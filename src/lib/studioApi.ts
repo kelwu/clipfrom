@@ -78,7 +78,36 @@ export async function queueJob(projectId: string, kind: JobKind, planId: string 
 }
 
 export const cancelJob = async (id: string) => { must(await supabase.from("studio_jobs").update({ status: "cancelled" }).eq("id", id).select("id")); };
-export const deleteProject = async (id: string) => { must(await supabase.from("studio_projects").delete().eq("id", id).select("id")); };
+/** Every file under a folder of the `studio` bucket (list() is one level deep, so walk sub-folders). */
+async function listStudioFiles(folder: string): Promise<string[]> {
+  const out: string[] = [];
+  for (let offset = 0; ; offset += 100) {
+    const { data, error } = await supabase.storage.from("studio").list(folder, { limit: 100, offset });
+    if (error) throw new Error(error.message);
+    for (const f of data ?? []) {
+      const path = `${folder}/${f.name}`;
+      if (f.id) out.push(path); else out.push(...await listStudioFiles(path)); // id is null for folders
+    }
+    if (!data || data.length < 100) return out;
+  }
+}
+
+/** Remove a project's previews and thumbnails: <owner>/<project_id>/... */
+export async function deleteProjectFiles(owner: string, projectId: string) {
+  const paths = await listStudioFiles(`${owner}/${projectId}`);
+  for (let i = 0; i < paths.length; i += 100) {
+    const { error } = await supabase.storage.from("studio").remove(paths.slice(i, i + 100));
+    if (error) throw new Error(error.message);
+  }
+  return paths.length;
+}
+
+/** Delete a project with its plans and jobs (cascade) and its stored files. Files go first, so a
+ *  failure there leaves the project in place to retry rather than orphaning the files. */
+export const deleteProject = async (p: Pick<ProjectRow, "id" | "owner">) => {
+  await deleteProjectFiles(p.owner, p.id);
+  must(await supabase.from("studio_projects").delete().eq("id", p.id).select("id"));
+};
 
 // ---------------------------------------------------------------- a plan's review bundle
 /** The bundle for one plan version, with signed URLs for its preview and thumbnails (valid 1 hour). */

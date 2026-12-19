@@ -4,6 +4,12 @@
 
 export interface HookOption { summary: string; source_moments: string; why: string }
 export interface VoLine { section: string; at: number; text: string; verify: string }
+/** A recorded take, cut into lines and placed on the edit by the PC (kv.voalign). */
+export interface PlacedVo {
+  file: string;                                            // take file name (the path stays on the PC)
+  lines: { in: number; out: number; at: number; text: string }[];
+  issues: string[];
+}
 export interface MontageItem {
   section?: string; kind: "video" | "photo"; src: string;
   in?: number; out?: number; dur?: number;
@@ -35,7 +41,7 @@ export interface Bundle {
   timeline: { start: number; end: number; thumb: string }[];
   plan: Plan;
   hook_options: HookOption[]; chosen_hook: number;
-  vo_draft: VoLine[]; notes: string[]; fixes: string[]; issues: [string, string][];
+  vo_draft: VoLine[]; vo?: PlacedVo | null; notes: string[]; fixes: string[]; issues: [string, string][];
   usage?: { model: string; cost_usd: number; seconds: number } | null;
   urls?: Record<string, string>;    // signed URLs for proxy and thumbs, added when loaded
 }

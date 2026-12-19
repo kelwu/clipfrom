@@ -18,6 +18,7 @@ import {
 const mono = '"Geist Mono", "Fira Mono", monospace';
 const sans = '"Geist", system-ui, sans-serif';
 const WPS = 2.7; // voiceover speaking rate used by the planner
+const GAP = 0.15; // space the PC keeps between placed voiceover lines (kv.voalign GAP_MIN)
 
 type Tab = "shots" | "hook" | "vo" | "notes";
 
@@ -42,6 +43,7 @@ export default function StudioReview() {
   const [now, setNow] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
+  const [voFile, setVoFile] = useState(() => localStorage.getItem(`studio-vo-file:${projectId}`) ?? "Claude-Edit\\Voiceover.mp4");
   const video = useRef<HTMLVideoElement>(null);
   const rowRefs = useRef<(HTMLLIElement | null)[]>([]);
 
@@ -97,6 +99,14 @@ export default function StudioReview() {
   };
   const sendReview = () => bundle && act(() => queueJob(projectId, "review", bundle.planId, { review: exportReview(bundle, review) }),
     "Changes sent. Your PC makes a new version with a fresh preview.");
+  // One job: your pending edits (if any) plus the recording. The PC cuts the take into lines and places them.
+  const placeVo = () => bundle && voFile.trim() && act(async () => {
+    localStorage.setItem(`studio-vo-file:${projectId}`, voFile.trim());
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      voiceover: { file: voFile.trim() },
+    });
+  }, "Sent. Your PC cuts your take into lines and renders a preview with your voice.");
   const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId),
     "Approved. Your PC renders the full-quality video.");
   const replan = () => budget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: budget }), "Plan queued for your PC.");
@@ -332,11 +342,15 @@ export default function StudioReview() {
                 </p>
               </div>
             )}
-            {b.engine === "montage" && b.vo_draft.length > 0 && (
+            {b.engine === "montage" && (b.vo ? (
+              <p style={{ margin: "10px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>
+                With your voiceover ({b.vo.file}), nat sound ducked under it. The amber bars show each line.
+              </p>
+            ) : b.vo_draft.length > 0 && (
               <p style={{ margin: "10px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>
                 Nat sound only. Voiceover is added after you record it; the amber ticks show where each line goes.
               </p>
-            )}
+            ))}
           </div>
 
           {/* Right: tabs */}
@@ -403,7 +417,8 @@ export default function StudioReview() {
               </div>
             )}
 
-            {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))} />}
+            {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
+              file={voFile} onFile={setVoFile} onPlace={placeVo} busy={busy || !!liveJob} edits={edits} />}
 
             {tab === "notes" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
@@ -518,7 +533,9 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
       <div style={{ position: "relative", height: 12 }} aria-hidden="true">
         <div style={{ position: "absolute", left: 0, width: pct(hookMax), top: 0, height: 8, borderTop: `1px solid ${T.inkDim}`, borderLeft: `1px solid ${T.inkDim}`, borderRight: `1px solid ${T.inkDim}` }} />
         <span style={{ position: "absolute", left: 4, top: -2, fontFamily: mono, fontSize: 9, fontWeight: 700, color: T.inkDim, background: T.bgDeep, padding: "0 3px" }}>HOOK</span>
-        {b.vo_draft.map((l, i) => (
+        {b.vo ? b.vo.lines.map((l, i) => (
+          <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: pct(l.out - l.in), height: 6, background: "oklch(75% 0.17 75 / 0.55)", borderRadius: 2 }} />
+        )) : b.vo_draft.map((l, i) => (
           <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: 2, height: 8, background: T.amber, borderRadius: 1 }} />
         ))}
       </div>
@@ -550,35 +567,79 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
   );
 }
 
-function VoPanel({ b, review, hookMax, onSeek, onText }: {
+function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, busy, edits }: {
   b: Bundle; review: Review; hookMax: number; onSeek: (t: number) => void; onText: (i: number, t: string) => void;
+  file: string; onFile: (f: string) => void; onPlace: () => void; busy: boolean; edits: number;
 }) {
   const lines = b.vo_draft.map((l, i) => ({ ...l, text: review.vo[i] ?? l.text }));
   const words = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
+  const placed = b.vo;
+  // match a draft line to its placed take by text (placement keeps the order, but skips lines it couldn't find)
+  const take = (text: string) => placed?.lines.find(p => p.text === text);
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <section aria-label="Your recording" style={{ padding: "14px 16px", borderRadius: 11, background: T.surface, border: `1px solid ${T.borderSoft}`, display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: T.ink }}>Your recording</h2>
+          {placed && <span style={{ fontFamily: mono, fontSize: 12, color: T.green }}>{placed.lines.length} of {b.vo_draft.length} lines placed</span>}
+        </div>
+        <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5, color: T.inkMuted }}>
+          {placed
+            ? <>The preview has your voice from <span style={{ fontFamily: mono, color: T.ink }}>{placed.file}</span>. Record again and send the new file to replace it.</>
+            : "Read the lines below in order, in one take. Retakes are fine: the last read of a line wins. Your PC finds each line, cuts it at the pauses and drops it on its shot."}
+        </p>
+        {placed && placed.issues.length > 0 && (
+          <ul style={{ margin: 0, padding: "8px 11px 8px 28px", borderRadius: 8, background: "oklch(75% 0.17 75 / 0.08)", border: "1px solid oklch(75% 0.17 75 / 0.22)", display: "flex", flexDirection: "column", gap: 4 }}>
+            {placed.issues.map((m, i) => <li key={i} style={{ fontSize: 13, lineHeight: 1.45, color: T.ink }}>{m}</li>)}
+          </ul>
+        )}
+        <label htmlFor="vo-file" style={{ fontSize: 12.5, fontWeight: 600, color: T.inkMuted }}>File on your PC</label>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <input
+            id="vo-file" value={file} onChange={e => onFile(e.target.value)} spellCheck={false}
+            placeholder={"Claude-Edit\\Voiceover.mp4"}
+            style={{ flex: "1 1 260px", minWidth: 0, padding: "8px 11px", borderRadius: 9, border: "1px solid oklch(100% 0 0 / 0.1)", background: T.bgDeep, color: T.ink, fontFamily: mono, fontSize: 13 }}
+          />
+          <button className="sr-primary" onClick={onPlace} disabled={busy || !file.trim()}>
+            {placed ? "Replace voiceover" : "Place my voiceover"}
+          </button>
+        </div>
+        <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.45, color: T.inkDim }}>
+          A path inside the footage folder, or a full path. MP4, MOV, M4A, WAV or MP3.
+          {edits > 0 && ` Your ${edits} pending change${edits !== 1 ? "s go" : " goes"} along with it.`}
+        </p>
+      </section>
+
       <p style={{ margin: 0, fontSize: 14, lineHeight: 1.5, color: T.inkMuted }}>
-        Draft lines for you to record. Facts the AI couldn't confirm from the footage are flagged; taste calls are left to you.
+        {placed
+          ? "Where each line landed. Change a line's words only if you'll record it again."
+          : "Draft lines for you to record. Facts the AI couldn't confirm from the footage are flagged; taste calls are left to you."}
       </p>
       {lines.map((l, i) => {
-        const secs = words(l.text) / WPS;
-        const next = lines[i + 1]?.at;
-        const overlaps = next !== undefined && l.at + secs > next;
-        const early = l.at < hookMax;
+        const t = take(b.vo_draft[i].text);
+        const secs = t ? t.out - t.in : words(l.text) / WPS;
+        const at = t ? t.at : l.at;
+        const next = lines[i + 1] ? (take(b.vo_draft[i + 1].text)?.at ?? lines[i + 1].at) : undefined;
+        const overlaps = next !== undefined && at + secs > next - (t ? GAP : 0) + 0.01; // placed lines keep a small gap, as on the PC
+        const early = at < hookMax;
+        const moved = t && Math.abs(t.at - l.at) > 0.05;
         const edited = review.vo[i] !== undefined && review.vo[i] !== b.vo_draft[i].text;
         return (
           <div key={i} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <button className="sr-time" onClick={() => onSeek(l.at)} aria-label={`Play from ${fmt(l.at)}`}>{fmt(l.at)}</button>
+              <button className="sr-time" onClick={() => onSeek(at)} aria-label={`Play from ${fmt(at)}`}>{fmt(at)}</button>
               {l.section && <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkMuted }}>{l.section}</span>}
               <span style={{ fontFamily: mono, fontSize: 12, color: overlaps ? T.amber : T.inkDim }}>
-                {words(l.text)} words · ~{secs.toFixed(1)}s{overlaps ? " · runs into the next line" : ""}
+                {t ? `your take ${secs.toFixed(1)}s` : `${words(l.text)} words · ~${secs.toFixed(1)}s`}
+                {overlaps ? " · runs into the next line" : ""}
               </span>
+              {placed && !t && <Badge tone="amber">Not found in the take</Badge>}
+              {moved && <Badge tone="neutral">Moved from {fmt(l.at)} to fit</Badge>}
               {early && <Badge tone="red">Starts inside the hook</Badge>}
               {edited && <button className="sr-btn" style={{ padding: "3px 8px", fontSize: 12 }} onClick={() => onText(i, b.vo_draft[i].text)}>Undo edit</button>}
             </div>
-            <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(l.at)}`} />
-            {l.verify && (
+            <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(at)}`} />
+            {l.verify && !placed && (
               <p style={{
                 margin: 0, padding: "8px 11px", borderRadius: 8, fontSize: 13, lineHeight: 1.45,
                 background: "oklch(75% 0.17 75 / 0.08)", border: "1px solid oklch(75% 0.17 75 / 0.22)", color: T.ink,

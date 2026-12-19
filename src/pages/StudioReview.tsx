@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import AppShell from "@/components/layout/AppShell";
+import VoRecorder from "@/components/studio/VoRecorder";
 import { T } from "@/lib/tokens";
 import { useCredits } from "@/lib/useCredits";
 import {
@@ -11,7 +12,7 @@ import {
 } from "@/lib/studioBundle";
 import {
   type ProjectRow, type PlanSummary, type JobRow, type DeviceRow,
-  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob,
+  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob, uploadTake,
   budgetFor, online, LIVE, STATUS_LABEL, JOB_LABEL,
 } from "@/lib/studioApi";
 
@@ -107,6 +108,14 @@ export default function StudioReview() {
       voiceover: { file: voFile.trim() },
     });
   }, "Sent. Your PC cuts your take into lines and renders a preview with your voice.");
+  // A take recorded on this page: upload it to the project's takes folder, then the PC fetches and places it.
+  const placeTake = (blob: Blob) => bundle && project && act(async () => {
+    const take = await uploadTake(project.owner, projectId, blob);
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      voiceover: { take },
+    });
+  }, "Take uploaded. Your PC cuts it into lines and renders a preview with your voice.");
   const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId),
     "Approved. Your PC renders the full-quality video.");
   const replan = () => budget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: budget }), "Plan queued for your PC.");
@@ -418,7 +427,7 @@ export default function StudioReview() {
             )}
 
             {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
-              file={voFile} onFile={setVoFile} onPlace={placeVo} busy={busy || !!liveJob} edits={edits} />}
+              file={voFile} onFile={setVoFile} onPlace={placeVo} onTake={placeTake} busy={busy || !!liveJob} edits={edits} />}
 
             {tab === "notes" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
@@ -567,10 +576,12 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
   );
 }
 
-function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, busy, edits }: {
+function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, onTake, busy, edits }: {
   b: Bundle; review: Review; hookMax: number; onSeek: (t: number) => void; onText: (i: number, t: string) => void;
-  file: string; onFile: (f: string) => void; onPlace: () => void; busy: boolean; edits: number;
+  file: string; onFile: (f: string) => void; onPlace: () => void; onTake: (blob: Blob) => void; busy: boolean; edits: number;
 }) {
+  const [mode, setMode] = useState<"record" | "file">(() => (localStorage.getItem("studio-vo-mode") as "record" | "file") ?? "record");
+  const pick = (m: "record" | "file") => { setMode(m); localStorage.setItem("studio-vo-mode", m); };
   const lines = b.vo_draft.map((l, i) => ({ ...l, text: review.vo[i] ?? l.text }));
   const words = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
   const placed = b.vo;
@@ -586,13 +597,30 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, bu
         <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.5, color: T.inkMuted }}>
           {placed
             ? <>The preview has your voice from <span style={{ fontFamily: mono, color: T.ink }}>{placed.file}</span>. Record again and send the new file to replace it.</>
-            : "Read the lines below in order, in one take. Retakes are fine: the last read of a line wins. Your PC finds each line, cuts it at the pauses and drops it on its shot."}
+            : "Read the lines in order, in one take. Retakes are fine: the last read of a line wins. Your PC finds each line, cuts it at the pauses and drops it on its shot."}
         </p>
         {placed && placed.issues.length > 0 && (
           <ul style={{ margin: 0, padding: "8px 11px 8px 28px", borderRadius: 8, background: "oklch(75% 0.17 75 / 0.08)", border: "1px solid oklch(75% 0.17 75 / 0.22)", display: "flex", flexDirection: "column", gap: 4 }}>
             {placed.issues.map((m, i) => <li key={i} style={{ fontSize: 13, lineHeight: 1.45, color: T.ink }}>{m}</li>)}
           </ul>
         )}
+        <div role="radiogroup" aria-label="How to add your voice" style={{ display: "inline-flex", alignSelf: "flex-start", padding: 3, borderRadius: 9, background: T.bgDeep, border: `1px solid ${T.borderSoft}` }}>
+          {([["record", "Record here"], ["file", "Use a file"]] as const).map(([m, label]) => (
+            <button key={m} role="radio" aria-checked={mode === m} onClick={() => pick(m)} style={{
+              padding: "5px 12px", borderRadius: 7, border: "none", cursor: "pointer", fontSize: 13, fontWeight: 600,
+              background: mode === m ? T.accentSubtle : "transparent", color: mode === m ? T.accent : T.inkMuted,
+            }}>{label}</button>
+          ))}
+        </div>
+        {mode === "record" ? (
+          <>
+            <VoRecorder lines={lines.map(l => l.text)} busy={busy} onUse={onTake} />
+            <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.45, color: T.inkDim }}>
+              The take is uploaded to your private Studio storage so your PC can fetch it, and saved in the footage folder under Claude-Edit\voiceover.
+              {edits > 0 && ` Your ${edits} pending change${edits !== 1 ? "s go" : " goes"} along with it.`}
+            </p>
+          </>
+        ) : (<>
         <label htmlFor="vo-file" style={{ fontSize: 12.5, fontWeight: 600, color: T.inkMuted }}>File on your PC</label>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <input
@@ -608,6 +636,7 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, bu
           A path inside the footage folder, or a full path. MP4, MOV, M4A, WAV or MP3.
           {edits > 0 && ` Your ${edits} pending change${edits !== 1 ? "s go" : " goes"} along with it.`}
         </p>
+        </>)}
       </section>
 
       <p style={{ margin: 0, fontSize: 14, lineHeight: 1.5, color: T.inkMuted }}>

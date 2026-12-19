@@ -78,6 +78,19 @@ export async function queueJob(projectId: string, kind: JobKind, planId: string 
 }
 
 export const cancelJob = async (id: string) => { must(await supabase.from("studio_jobs").update({ status: "cancelled" }).eq("id", id).select("id")); };
+/** Upload a voiceover take recorded in the browser to <owner>/<project>/takes/take-YYYYMMDD-HHMMSS.<ext>.
+ *  Returns the file name, which the PC uses to fetch it (studio-device take_url). */
+export async function uploadTake(owner: string, projectId: string, blob: Blob): Promise<string> {
+  const type = (blob.type || "audio/webm").split(";")[0];
+  const ext = ({ "audio/webm": "webm", "audio/mp4": "m4a", "audio/ogg": "ogg" } as Record<string, string>)[type];
+  if (!ext) throw new Error(`This browser recorded ${type}, which Studio can't use yet. Try Chrome.`);
+  const d = new Date(), p = (n: number) => String(n).padStart(2, "0");
+  const name = `take-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.${ext}`;
+  const { error } = await supabase.storage.from("studio").upload(`${owner}/${projectId}/takes/${name}`, blob, { contentType: type, upsert: false });
+  if (error) throw new Error(`Upload failed: ${error.message}`);
+  return name;
+}
+
 /** Every file under a folder of the `studio` bucket (list() is one level deep, so walk sub-folders). */
 async function listStudioFiles(folder: string): Promise<string[]> {
   const out: string[] = [];

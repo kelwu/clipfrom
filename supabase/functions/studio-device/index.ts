@@ -27,6 +27,7 @@ const BUCKET = "studio";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const UPLOAD_NAME = /^(proxy\.mp4|bundle\.json|thumbs\/\d{2,3}\.jpg)$/;
+const TAKE_NAME = /^take-\d{8}-\d{6}\.(webm|m4a|ogg)$/;
 const PROJECT_STATUS = new Set(["briefing", "planning", "rendering", "ready", "final_ready", "failed"]);
 const DEVICE_JOB_STATUS = new Set(["running", "done", "failed"]);
 const MAX_JSON_BYTES = 2_000_000;
@@ -207,6 +208,19 @@ async function uploadUrls(admin: SupabaseClient, dev: Device, body: Record<strin
   return { bucket: BUCKET, uploads: out };
 }
 
+// A voiceover take recorded in the browser: <owner>/<project_id>/takes/<name>. The PC downloads it to the
+// footage folder. Only takes of the device owner's own projects, and the link lasts 10 minutes.
+async function takeUrl(admin: SupabaseClient, dev: Device, body: Record<string, unknown>) {
+  const projectId = uuid(body.project_id, "project_id");
+  await ownProject(admin, dev, projectId);
+  const name = typeof body.name === "string" ? body.name : "";
+  if (!TAKE_NAME.test(name)) throw new HttpError(400, "bad take name");
+  const path = `${dev.owner}/${projectId}/takes/${name}`;
+  const { data, error } = await admin.storage.from(BUCKET).createSignedUrl(path, 600);
+  if (error || !data) throw new HttpError(404, "take not found");
+  return { path, signed_url: data.signedUrl };
+}
+
 async function syncStyles(admin: SupabaseClient, dev: Device, body: Record<string, unknown>) {
   const styles = Array.isArray(body.styles) ? body.styles : [];
   if (!styles.length || styles.length > 20) throw new HttpError(400, "styles: 1-20 entries");
@@ -251,6 +265,7 @@ Deno.serve(async (req) => {
       case "set_bundle":     return json(await setBundle(admin, dev, body));
       case "upload_urls":    return json(await uploadUrls(admin, dev, body));
       case "sync_styles":    return json(await syncStyles(admin, dev, body));
+      case "take_url":       return json(await takeUrl(admin, dev, body));
       default:               return json({ error: "unknown action" }, 400);
     }
   } catch (err) {

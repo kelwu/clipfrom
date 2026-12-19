@@ -41,6 +41,8 @@ import InstagramCallback from "./pages/InstagramCallback";
 import ClipReview from "./pages/ClipReview";
 import HighlightPicker from "./pages/HighlightPicker";
 import Admin from "./pages/Admin";
+import StudioDrafts from "./pages/StudioDrafts";
+import StudioReview from "./pages/StudioReview";
 import NotFound from "./pages/NotFound";
 
 const queryClient = new QueryClient();
@@ -65,6 +67,8 @@ const App = () => (
             <Route path="/results/:projectId" element={<ProtectedRoute><VideoResults /></ProtectedRoute>} />
             <Route path="/review/:projectId" element={<ProtectedRoute><ClipReview /></ProtectedRoute>} />
             <Route path="/highlight-picker/:projectId" element={<ProtectedRoute><HighlightPicker /></ProtectedRoute>} />
+            <Route path="/studio" element={<ProtectedRoute><StudioDrafts /></ProtectedRoute>} />
+            <Route path="/studio/drafts/:bundleId" element={<ProtectedRoute><StudioReview /></ProtectedRoute>} />
             <Route path="/studio/:projectId" element={<ProtectedRoute><Studio /></ProtectedRoute>} />
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />
             <Route path="/upgrade/success" element={<ProtectedRoute><UpgradeSuccess /></ProtectedRoute>} />

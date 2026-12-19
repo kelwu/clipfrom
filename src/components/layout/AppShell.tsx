@@ -31,6 +31,13 @@ const libraryIcon = (
   </svg>
 );
 
+const studioIcon = (
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+    <circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+    <line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/>
+  </svg>
+);
+
 const logoMark = (
   <div style={{
     width: 32, height: 32, background: C.accent, borderRadius: 9,
@@ -228,6 +235,29 @@ export default function AppShell({ children, activePage }: AppShellProps) {
                 <span style={{ color: isActive ? C.accent : C.fgMuted, flexShrink: 0 }}>{libraryIcon}</span>
                 <span style={{ fontSize: 15, fontWeight: isActive ? 500 : 400, color: isActive ? C.accent : C.fgMuted }}>
                   Library
+                </span>
+              </button>
+            );
+          })()}
+          {isAdmin && (() => {
+            // ClipFrom Studio (AI edits to a channel's style rules): admin-only while in development
+            const isActive = activePage === "Studio";
+            return (
+              <button
+                className={!isActive ? "shell-nav-item" : ""}
+                onClick={() => go("/studio")}
+                aria-current={isActive ? "page" : undefined}
+                style={{
+                  display: "flex", alignItems: "center", gap: 11,
+                  padding: "10px 12px", borderRadius: 10, width: "100%", textAlign: "left",
+                  border: `1px solid ${isActive ? "oklch(72% 0.17 280 / 0.2)" : "transparent"}`,
+                  background: isActive ? C.accentSubtle : "none",
+                  cursor: "pointer", fontFamily: sans, transition: "all 0.12s",
+                }}
+              >
+                <span style={{ color: isActive ? C.accent : C.fgMuted, flexShrink: 0 }}>{studioIcon}</span>
+                <span style={{ fontSize: 15, fontWeight: isActive ? 500 : 400, color: isActive ? C.accent : C.fgMuted }}>
+                  Studio
                 </span>
               </button>
             );

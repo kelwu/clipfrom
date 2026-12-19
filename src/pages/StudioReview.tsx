@@ -1,0 +1,566 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
+import { toast } from "sonner";
+import AppShell from "@/components/layout/AppShell";
+import { T } from "@/lib/tokens";
+import { useCredits } from "@/lib/useCredits";
+import {
+  type Bundle, type Review, type PlanItem, type ItemEdit,
+  loadBundle, loadReview, saveReview, emptyReview, assetUrl, isMontage,
+  itemSeconds, canTrim, editCount, exportReview, fmt, round, TRIM_STEP,
+} from "@/lib/studioBundle";
+
+const mono = '"Geist Mono", "Fira Mono", monospace';
+const sans = '"Geist", system-ui, sans-serif';
+const WPS = 2.7; // voiceover speaking rate used by the planner
+
+type Tab = "shots" | "hook" | "vo" | "notes";
+
+export default function StudioReview() {
+  const { bundleId = "" } = useParams();
+  const navigate = useNavigate();
+  const { isAdmin, loaded } = useCredits();
+  const [bundle, setBundle] = useState<Bundle | null | undefined>(undefined);
+  const [review, setReview] = useState<Review>(emptyReview);
+  const [tab, setTab] = useState<Tab>("shots");
+  const [now, setNow] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [skipCuts, setSkipCuts] = useState(true);
+  const video = useRef<HTMLVideoElement>(null);
+  const rowRefs = useRef<(HTMLLIElement | null)[]>([]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    loadBundle(bundleId).then(b => { setBundle(b); if (b) setReview(loadReview(b.id)); });
+  }, [bundleId, isAdmin]);
+
+  const update = (fn: (r: Review) => Review) => setReview(prev => {
+    const next = fn(prev);
+    if (bundle) saveReview(bundle.id, next);
+    return next;
+  });
+
+  const total = bundle?.proxy_seconds ?? bundle?.timeline.at(-1)?.end ?? 0;
+  const active = bundle ? bundle.timeline.findIndex(t => now >= t.start && now < t.end) : -1;
+  const edits = bundle ? editCount(review, bundle) : 0;
+  const editedLength = useMemo(
+    () => bundle ? round(bundle.plan.items.reduce((s, it, i) => s + itemSeconds(it, review.items[i]), 0)) : 0,
+    [bundle, review],
+  );
+
+  // Parts of the preview your edits cut out (dropped shots, trimmed heads and tails).
+  // Playback jumps over them, so the preview plays your cut without a re-render.
+  const skips = useMemo(() => {
+    if (!bundle || !skipCuts) return [];
+    const out: [number, number][] = [];
+    bundle.timeline.forEach((t, i) => {
+      const e = review.items[i]; if (!e) return;
+      if (e.drop) out.push([t.start, t.end]);
+      else {
+        if ((e.dIn ?? 0) > 0) out.push([t.start, t.start + e.dIn!]);
+        if ((e.dOut ?? 0) < 0) out.push([t.end + e.dOut!, t.end]);
+      }
+    });
+    out.sort((a, b) => a[0] - b[0]);
+    const merged: [number, number][] = [];
+    for (const r of out) {
+      const last = merged.at(-1);
+      if (last && r[0] <= last[1] + 0.01) last[1] = Math.max(last[1], r[1]); else merged.push([...r]);
+    }
+    return merged;
+  }, [bundle, review, skipCuts]);
+
+  useEffect(() => {
+    const v = video.current;
+    if (!playing || !v || !skips.length) return;
+    let raf = 0;
+    const tick = () => {
+      const t = v.currentTime;
+      const s = skips.find(([a, b]) => t >= a - 0.02 && t < b - 0.02);
+      if (s) v.currentTime = Math.min(s[1] + 0.001, v.duration || s[1]);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, skips]);
+
+  // Keep the playing shot in view in the list
+  useEffect(() => {
+    if (!playing || active < 0 || tab !== "shots") return;
+    rowRefs.current[active]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [active, playing, tab]);
+
+  const seek = (t: number, play = true) => {
+    const v = video.current; if (!v) return;
+    v.currentTime = Math.max(0, t + 0.001);
+    if (play) v.play().catch(() => {});
+  };
+
+  const setItem = (i: number, fn: (e: ItemEdit) => ItemEdit) =>
+    update(r => ({ ...r, items: { ...r.items, [i]: fn(r.items[i] ?? {}) } }));
+
+  const doExport = () => {
+    if (!bundle) return;
+    const data = exportReview(bundle, review);
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = `${bundle.id}.review.json`; a.click();
+    URL.revokeObjectURL(url);
+    toast.success("Review saved to your Downloads", {
+      description: `On your PC: python -m kv.bundle apply ${bundle.id}.review.json --plan <the plan it came from>`,
+      duration: 10000,
+    });
+  };
+
+  if (loaded && !isAdmin) return <AppShell><Centered>This page isn't available.</Centered></AppShell>;
+  if (!loaded || bundle === undefined) return <AppShell activePage="Studio"><Centered>Loading…</Centered></AppShell>;
+  if (bundle === null) return (
+    <AppShell activePage="Studio">
+      <Centered>
+        <p style={{ marginBottom: 16 }}>We couldn't find that draft.</p>
+        <button className="sr-btn" onClick={() => navigate("/studio")}>Back to Studio</button>
+      </Centered>
+    </AppShell>
+  );
+
+  const b = bundle;
+  const vertical = b.size[1] > b.size[0];
+  const target = b.style?.deliverable?.target_s;
+  const hookMax = b.style?.hook?.max_s ?? 3;
+  const hookPick = review.hook ?? b.chosen_hook;
+
+  return (
+    <AppShell activePage="Studio">
+      <style>{`
+        .sr-btn { padding: 7px 12px; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 8px; font-size: 13px; font-weight: 600; color: ${T.inkMuted}; cursor: pointer; font-family: ${sans}; transition: all 0.15s; }
+        .sr-btn:hover:not(:disabled) { background: ${T.accentSubtle}; border-color: ${T.accentBorder}; color: ${T.accent}; }
+        .sr-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .sr-btn:focus-visible, .sr-step:focus-visible, .sr-tab:focus-visible, .sr-row-main:focus-visible, .sr-hook:focus-visible, .sr-time:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
+        .sr-step { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 6px; color: ${T.inkMuted}; font-family: ${mono}; font-size: 14px; cursor: pointer; }
+        .sr-step:hover:not(:disabled) { border-color: ${T.accentBorder}; color: ${T.accent}; }
+        .sr-step:disabled { opacity: 0.3; cursor: not-allowed; }
+        .sr-tab { padding: 10px 2px; margin-right: 22px; background: none; border: none; border-bottom: 2px solid transparent; color: ${T.inkMuted}; font-size: 14px; font-family: ${sans}; cursor: pointer; white-space: nowrap; }
+        .sr-tab[aria-selected="true"] { color: ${T.ink}; border-bottom-color: ${T.accent}; font-weight: 500; }
+        .sr-row { display: flex; gap: 12px; padding: 10px; border-radius: 10px; border: 1px solid transparent; transition: background 0.12s, border-color 0.12s; }
+        .sr-row:hover { background: oklch(100% 0 0 / 0.025); }
+        .sr-row.active { border-color: ${T.accentBorder}; background: ${T.accentSubtle}; }
+        .sr-row.dropped .sr-row-main { opacity: 0.45; }
+        .sr-row.dropped .sr-note { text-decoration: line-through; }
+        .sr-row-main { flex: 1; min-width: 0; display: flex; gap: 12px; text-align: left; background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; border-radius: 6px; }
+        .sr-hook { text-align: left; width: 100%; padding: 14px 16px; border-radius: 10px; background: ${T.surface}; border: 1px solid ${T.borderSoft}; color: inherit; font: inherit; cursor: pointer; }
+        .sr-hook[aria-checked="true"] { border-color: ${T.accentBorder}; background: ${T.accentSubtle}; }
+        .sr-time { background: none; border: none; padding: 0; font-family: ${mono}; font-size: 13px; font-weight: 700; color: ${T.accent}; cursor: pointer; border-radius: 4px; }
+        .sr-vo { width: 100%; resize: vertical; min-height: 56px; padding: 9px 11px; border-radius: 9px; border: 1px solid oklch(100% 0 0 / 0.1); background: ${T.bgDeep}; color: ${T.ink}; font-size: 15px; line-height: 1.45; font-family: ${sans}; }
+        .sr-vo:focus { outline: none; border-color: oklch(72% 0.17 280 / 0.5); }
+        .sr-grid { display: grid; grid-template-columns: ${vertical ? "320px" : "minmax(360px, 560px)"} minmax(0, 1fr); gap: 28px; align-items: start; }
+        .sr-left { position: sticky; top: 0; }
+        @media (pointer: coarse) { .sr-step { width: 36px; height: 36px; } }
+        @media (max-width: 1099px) {
+          .sr-grid { grid-template-columns: minmax(0, 1fr); }
+          .sr-left { position: static; max-width: ${vertical ? "340px" : "640px"}; margin: 0 auto; width: 100%; }
+        }
+        @media (max-width: 560px) {
+          .sr-row { flex-wrap: wrap; }
+          .sr-controls { width: 100%; justify-content: flex-end; }
+        }
+      `}</style>
+
+      {/* Topbar */}
+      <div style={{
+        display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap",
+        padding: "12px clamp(16px, 3vw, 28px)", borderBottom: `1px solid ${T.borderSoft}`,
+        background: "oklch(11% 0.018 255)", flexShrink: 0, fontFamily: sans,
+      }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+          <button className="sr-btn" onClick={() => navigate("/studio")} aria-label="Back to Studio" style={{ padding: "6px 9px" }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="15,18 9,12 15,6"/></svg>
+          </button>
+          <div style={{ minWidth: 0 }}>
+            <h1 style={{ fontSize: 17, fontWeight: 500, color: T.ink, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              {b.name}
+            </h1>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
+              {b.style && <span style={{ fontSize: 13, color: T.inkMuted }}>{b.style.name} · {b.plan.deliverable}</span>}
+              <Badge tone="amber">AI draft</Badge>
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {edits > 0 && (
+            <>
+              <span style={{ fontFamily: mono, fontSize: 13, color: T.inkMuted }}>{edits} change{edits !== 1 ? "s" : ""}</span>
+              <button className="sr-btn" onClick={() => { update(() => emptyReview()); toast.message("Changes cleared"); }}>
+                Reset
+              </button>
+            </>
+          )}
+          <button
+            onClick={doExport}
+            title="Download your review as a file the toolkit can render from"
+            style={{
+              padding: "8px 16px", background: T.accent, border: "none", borderRadius: 9,
+              fontSize: 14, fontWeight: 600, color: T.bgDeep, cursor: "pointer", fontFamily: sans,
+              boxShadow: "0 2px 12px oklch(72% 0.17 280 / 0.3)",
+            }}
+          >
+            Export review
+          </button>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div style={{ flex: 1, overflowY: "auto", padding: "22px clamp(16px, 3vw, 32px) 48px", fontFamily: sans }}>
+        <div className="sr-grid">
+          {/* Left: player, strip, readouts */}
+          <div className="sr-left">
+            <video
+              ref={video}
+              src={assetUrl(b.id, b.proxy)}
+              controls playsInline preload="metadata"
+              onTimeUpdate={e => setNow(e.currentTarget.currentTime)}
+              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+              style={{
+                width: "100%", aspectRatio: `${b.size[0]} / ${b.size[1]}`, display: "block",
+                background: "#000", borderRadius: 12, border: `1px solid ${T.borderSoft}`,
+              }}
+            />
+            <Strip b={b} review={review} now={now} total={total} hookMax={hookMax} active={active} onSeek={t => seek(t, false)} />
+
+            <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "7px 14px", margin: "16px 2px 0", fontSize: 13 }}>
+              <Readout label="Length">
+                {fmt(total)}
+                {edits > 0 && Math.abs(editedLength - total) > 0.05 && <span style={{ color: T.amber }}> → {fmt(editedLength)} edited</span>}
+              </Readout>
+              {target && <Readout label="Target">{fmt(target[0], 0)}–{fmt(target[1], 0)}</Readout>}
+              <Readout label="Shots">{b.plan.items.length - Object.values(review.items).filter(e => e.drop).length} of {b.plan.items.length}</Readout>
+              {b.usage && <Readout label="Planned by">{modelName(b.usage.model)} · ${b.usage.cost_usd.toFixed(2)} · {Math.round(b.usage.seconds)}s</Readout>}
+            </dl>
+            {edits > 0 && (
+              <div style={{ margin: "14px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", color: T.ink }}>
+                  <input type="checkbox" checked={skipCuts} onChange={e => setSkipCuts(e.target.checked)} style={{ accentColor: T.accent }} />
+                  Play my cut
+                </label>
+                <p style={{ margin: "6px 0 0" }}>
+                  {skipCuts
+                    ? "Playback jumps over dropped shots and trimmed frames. Longer shots and a new hook show up after you export and re-render."
+                    : "Playing the AI draft as rendered."}
+                </p>
+              </div>
+            )}
+            {b.engine === "montage" && b.vo_draft.length > 0 && (
+              <p style={{ margin: "10px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>
+                Nat sound only. Voiceover is added after you record it; the amber ticks show where each line goes.
+              </p>
+            )}
+          </div>
+
+          {/* Right: tabs */}
+          <div style={{ minWidth: 0 }}>
+            <div role="tablist" aria-label="Review" style={{ display: "flex", borderBottom: `1px solid ${T.borderSoft}`, marginBottom: 14, overflowX: "auto" }}>
+              {([
+                ["shots", `Shots`, b.plan.items.length],
+                ["hook", "Hook", b.hook_options.length],
+                ["vo", "Voiceover", b.vo_draft.length],
+                ["notes", "AI notes", b.notes.length + b.fixes.length],
+              ] as [Tab, string, number][]).filter(([t, , n]) => t !== "vo" || n > 0).map(([t, label, n]) => (
+                <button key={t} role="tab" className="sr-tab" aria-selected={tab === t} onClick={() => setTab(t)}>
+                  {label} <span style={{ fontFamily: mono, fontSize: 12, color: T.inkDim, marginLeft: 3 }}>{n}</span>
+                </button>
+              ))}
+            </div>
+
+            {tab === "shots" && (
+              <ol style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 2 }}>
+                {b.plan.items.map((it, i) => (
+                  <ShotRow
+                    key={i} i={i} it={it} b={b} e={review.items[i]} active={i === active} vertical={vertical}
+                    rowRef={el => { rowRefs.current[i] = el; }}
+                    onSeek={() => seek(b.timeline[i].start)}
+                    onEdit={fn => setItem(i, fn)}
+                  />
+                ))}
+              </ol>
+            )}
+
+            {tab === "hook" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {b.style?.hook?.patterns?.[0] && (
+                  <p style={{ margin: "0 0 4px", fontSize: 14, lineHeight: 1.5, color: T.inkMuted }}>
+                    <span style={{ color: T.ink, fontWeight: 500 }}>{b.style.name} rule, first {hookMax}s: </span>
+                    {b.style.hook.patterns[0]}
+                  </p>
+                )}
+                <div role="radiogroup" aria-label="Hook options" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {b.hook_options.map((h, i) => (
+                    <button
+                      key={i} role="radio" aria-checked={hookPick === i} className="sr-hook"
+                      onClick={() => update(r => ({ ...r, hook: i === b.chosen_hook ? null : i }))}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                        <span style={{ fontFamily: mono, fontSize: 12, fontWeight: 700, color: hookPick === i ? T.accent : T.inkDim }}>
+                          OPTION {i + 1}
+                        </span>
+                        {i === b.chosen_hook && <Badge tone="neutral">AI pick · in preview</Badge>}
+                      </div>
+                      <p style={{ margin: "0 0 8px", fontSize: 15, lineHeight: 1.5, color: T.ink }}>{h.summary}</p>
+                      <p style={{ margin: "0 0 8px", fontFamily: mono, fontSize: 12, color: T.inkDim }}>{h.source_moments}</p>
+                      <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: T.inkMuted }}>{h.why}</p>
+                    </button>
+                  ))}
+                </div>
+                {review.hook !== null && review.hook !== b.chosen_hook && (
+                  <p style={{ margin: 0, fontSize: 13, lineHeight: 1.45, color: T.amber }}>
+                    Saved with your review. Re-planning the opening around option {review.hook + 1} comes with the PC link;
+                    until then the preview keeps option {b.chosen_hook + 1}.
+                  </p>
+                )}
+                <div><button className="sr-btn" onClick={() => seek(0)}>Play the opening</button></div>
+              </div>
+            )}
+
+            {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))} />}
+
+            {tab === "notes" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+                <Section title="Checks">
+                  {b.issues.length === 0
+                    ? <p style={{ margin: 0, fontSize: 14, color: T.green }}>Every channel rule check passed.</p>
+                    : <List items={b.issues.map(([lvl, m]) => `${lvl}: ${m}`)} />}
+                </Section>
+                <Section title="Notes from the AI"><List items={b.notes} /></Section>
+                {b.fixes.length > 0 && (
+                  <Section title="Fixed automatically" hint="Mechanical corrections the toolkit made to the AI's plan before you saw it.">
+                    <List items={b.fixes} mono />
+                  </Section>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </AppShell>
+  );
+}
+
+// ---------------------------------------------------------------- pieces
+
+function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
+  i: number; it: PlanItem; b: Bundle; e?: ItemEdit; active: boolean; vertical: boolean;
+  rowRef: (el: HTMLLIElement | null) => void; onSeek: () => void; onEdit: (fn: (e: ItemEdit) => ItemEdit) => void;
+}) {
+  const t = b.timeline[i];
+  const dropped = !!e?.drop;
+  const photo = isMontage(it) && it.kind === "photo";
+  const secs = itemSeconds(it, { ...e, drop: false });
+  const changed = !!(e?.dIn || e?.dOut);
+  const step = (which: "dIn" | "dOut", d: number) => onEdit(x => ({ ...x, [which]: round((x[which] ?? 0) + d) || undefined }));
+  const src = isMontage(it) ? it.src : it.voice.src ?? "silent";
+  const span = isMontage(it)
+    ? photo ? `photo ${it.src}` : `${it.src} ${(it.in ?? 0).toFixed(2)}–${(it.out ?? 0).toFixed(2)}s`
+    : `${src} ${it.voice.in.toFixed(2)}–${it.voice.out.toFixed(2)}s · ${it.layout}`;
+
+  return (
+    <li ref={rowRef} className={`sr-row${active ? " active" : ""}${dropped ? " dropped" : ""}`}>
+      <button className="sr-row-main" onClick={onSeek} aria-label={`Play shot ${i + 1} from ${fmt(t.start)}`}>
+        <img
+          src={assetUrl(b.id, t.thumb)} alt="" loading="lazy"
+          style={{ width: vertical ? 50 : 96, height: vertical ? 89 : 54, objectFit: "cover", borderRadius: 6, flexShrink: 0, background: T.surface }}
+        />
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+            <span style={{ fontFamily: mono, fontSize: 13, fontWeight: 700, color: active ? T.accent : T.ink }}>{fmt(t.start)}</span>
+            <span style={{ fontFamily: mono, fontSize: 12, color: changed ? T.amber : T.inkDim }}>{secs.toFixed(1)}s</span>
+            {it.section && <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkMuted }}>{it.section}</span>}
+            {dropped && <Badge tone="red">Dropped</Badge>}
+          </div>
+          <p className="sr-note" style={{ margin: "0 0 5px", fontSize: 14, lineHeight: 1.4, color: T.ink }}>{it.note || "—"}</p>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <Mini>{span}</Mini>
+            {isMontage(it) && <Mini>{it.grade}</Mini>}
+            {isMontage(it) && it.pan && <Mini>pan</Mini>}
+            {isMontage(it) && !!it.push && <Mini>{it.push > 0 ? "push in" : "pull out"} {Math.round(Math.abs(it.push) * 100)}%</Mini>}
+            {e?.dIn ? <Mini tone="amber">start {e.dIn > 0 ? "+" : ""}{e.dIn.toFixed(1)}s</Mini> : null}
+            {e?.dOut ? <Mini tone="amber">end {e.dOut > 0 ? "+" : ""}{e.dOut.toFixed(1)}s</Mini> : null}
+          </div>
+        </div>
+      </button>
+      <div className="sr-controls" style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+        {!dropped && (
+          <>
+            {!photo && (
+              <Stepper label="Start" onMinus={() => step("dIn", -TRIM_STEP)} onPlus={() => step("dIn", TRIM_STEP)}
+                minusOk={canTrim(it, e, "dIn", -TRIM_STEP)} plusOk={canTrim(it, e, "dIn", TRIM_STEP)}
+                minusLabel={`Start shot ${i + 1} earlier`} plusLabel={`Start shot ${i + 1} later`} />
+            )}
+            <Stepper label={photo ? "Length" : "End"} onMinus={() => step("dOut", -TRIM_STEP)} onPlus={() => step("dOut", TRIM_STEP)}
+              minusOk={canTrim(it, e, "dOut", -TRIM_STEP)} plusOk={canTrim(it, e, "dOut", TRIM_STEP)}
+              minusLabel={`End shot ${i + 1} earlier`} plusLabel={`End shot ${i + 1} later`} />
+          </>
+        )}
+        <button className="sr-btn" style={{ minWidth: 72 }} onClick={() => onEdit(x => ({ ...x, drop: !x.drop || undefined }))}>
+          {dropped ? "Restore" : "Drop"}
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function Stepper({ label, onMinus, onPlus, minusOk, plusOk, minusLabel, plusLabel }: {
+  label: string; onMinus: () => void; onPlus: () => void; minusOk: boolean; plusOk: boolean; minusLabel: string; plusLabel: string;
+}) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3 }}>
+      <span style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", color: T.inkDim, textTransform: "uppercase" }}>{label}</span>
+      <div style={{ display: "flex", gap: 3 }}>
+        <button className="sr-step" onClick={onMinus} disabled={!minusOk} aria-label={minusLabel}>−</button>
+        <button className="sr-step" onClick={onPlus} disabled={!plusOk} aria-label={plusLabel}>+</button>
+      </div>
+    </div>
+  );
+}
+
+function Strip({ b, review, now, total, hookMax, active, onSeek }: {
+  b: Bundle; review: Review; now: number; total: number; hookMax: number; active: number; onSeek: (t: number) => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const pct = (t: number) => `${Math.min(100, (t / (total || 1)) * 100)}%`;
+  const click = (ev: React.MouseEvent) => {
+    const r = ref.current?.getBoundingClientRect(); if (!r) return;
+    onSeek(((ev.clientX - r.left) / r.width) * total);
+  };
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ position: "relative", height: 12 }} aria-hidden="true">
+        <div style={{ position: "absolute", left: 0, width: pct(hookMax), top: 0, height: 8, borderTop: `1px solid ${T.inkDim}`, borderLeft: `1px solid ${T.inkDim}`, borderRight: `1px solid ${T.inkDim}` }} />
+        <span style={{ position: "absolute", left: 4, top: -2, fontFamily: mono, fontSize: 9, fontWeight: 700, color: T.inkDim, background: T.bgDeep, padding: "0 3px" }}>HOOK</span>
+        {b.vo_draft.map((l, i) => (
+          <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: 2, height: 8, background: T.amber, borderRadius: 1 }} />
+        ))}
+      </div>
+      <div
+        ref={ref} onClick={click}
+        role="slider" aria-label="Edit timeline" aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(now)}
+        tabIndex={-1}
+        style={{ position: "relative", display: "flex", height: 30, borderRadius: 6, overflow: "hidden", cursor: "pointer", background: T.surface }}
+      >
+        {b.timeline.map((t, i) => {
+          const it = b.plan.items[i];
+          const dropped = review.items[i]?.drop;
+          const photo = isMontage(it) && it.kind === "photo";
+          return (
+            <div key={i} title={`${fmt(t.start)} ${it.note ?? ""}`} style={{
+              width: pct(t.end - t.start), flexShrink: 0, borderRight: `1px solid ${T.bgDeep}`,
+              background: dropped
+                ? `repeating-linear-gradient(135deg, oklch(65% 0.2 25 / 0.35) 0 4px, transparent 4px 8px)`
+                : i === active ? "oklch(72% 0.17 280 / 0.45)" : photo ? T.surfaceLifted : T.surfaceRaised,
+            }} />
+          );
+        })}
+        <div style={{ position: "absolute", top: 0, bottom: 0, left: pct(now), width: 2, background: T.ink, boxShadow: "0 0 6px oklch(96% 0.005 250 / 0.6)" }} />
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", marginTop: 5, fontFamily: mono, fontSize: 11, color: T.inkDim }}>
+        <span>{fmt(now)}</span><span>{fmt(total)}</span>
+      </div>
+    </div>
+  );
+}
+
+function VoPanel({ b, review, hookMax, onSeek, onText }: {
+  b: Bundle; review: Review; hookMax: number; onSeek: (t: number) => void; onText: (i: number, t: string) => void;
+}) {
+  const lines = b.vo_draft.map((l, i) => ({ ...l, text: review.vo[i] ?? l.text }));
+  const words = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <p style={{ margin: 0, fontSize: 14, lineHeight: 1.5, color: T.inkMuted }}>
+        Draft lines for you to record. Facts the AI couldn't confirm from the footage are flagged; taste calls are left to you.
+      </p>
+      {lines.map((l, i) => {
+        const secs = words(l.text) / WPS;
+        const next = lines[i + 1]?.at;
+        const overlaps = next !== undefined && l.at + secs > next;
+        const early = l.at < hookMax;
+        const edited = review.vo[i] !== undefined && review.vo[i] !== b.vo_draft[i].text;
+        return (
+          <div key={i} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <button className="sr-time" onClick={() => onSeek(l.at)} aria-label={`Play from ${fmt(l.at)}`}>{fmt(l.at)}</button>
+              {l.section && <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkMuted }}>{l.section}</span>}
+              <span style={{ fontFamily: mono, fontSize: 12, color: overlaps ? T.amber : T.inkDim }}>
+                {words(l.text)} words · ~{secs.toFixed(1)}s{overlaps ? " · runs into the next line" : ""}
+              </span>
+              {early && <Badge tone="red">Starts inside the hook</Badge>}
+              {edited && <button className="sr-btn" style={{ padding: "3px 8px", fontSize: 12 }} onClick={() => onText(i, b.vo_draft[i].text)}>Undo edit</button>}
+            </div>
+            <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(l.at)}`} />
+            {l.verify && (
+              <p style={{
+                margin: 0, padding: "8px 11px", borderRadius: 8, fontSize: 13, lineHeight: 1.45,
+                background: "oklch(75% 0.17 75 / 0.08)", border: "1px solid oklch(75% 0.17 75 / 0.22)", color: T.ink,
+              }}>
+                <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 700, color: T.amber, marginRight: 8 }}>CHECK</span>{l.verify}
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Badge({ tone, children }: { tone: "amber" | "red" | "neutral"; children: React.ReactNode }) {
+  const c = tone === "amber" ? T.amber : tone === "red" ? T.red : T.inkMuted;
+  return (
+    <span style={{
+      display: "inline-flex", padding: "2px 8px", borderRadius: 999, fontFamily: mono, fontSize: 11, fontWeight: 600,
+      color: c, background: tone === "neutral" ? "oklch(100% 0 0 / 0.05)" : `color-mix(in oklch, ${c} 9%, transparent)`,
+      border: `1px solid ${tone === "neutral" ? T.borderSoft : `color-mix(in oklch, ${c} 24%, transparent)`}`, whiteSpace: "nowrap",
+    }}>{children}</span>
+  );
+}
+
+function Mini({ children, tone }: { children: React.ReactNode; tone?: "amber" }) {
+  return (
+    <span style={{
+      padding: "2px 6px", borderRadius: 4, fontFamily: mono, fontSize: 11,
+      background: tone ? "oklch(75% 0.17 75 / 0.1)" : "oklch(100% 0 0 / 0.05)", color: tone ? T.amber : T.inkDim,
+    }}>{children}</span>
+  );
+}
+
+function Readout({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <>
+      <dt style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkDim, paddingTop: 2 }}>{label}</dt>
+      <dd style={{ margin: 0, fontFamily: mono, fontSize: 13, color: T.ink }}>{children}</dd>
+    </>
+  );
+}
+
+function Section({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <section>
+      <h2 style={{ margin: "0 0 8px", fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkMuted }}>{title}</h2>
+      {hint && <p style={{ margin: "0 0 8px", fontSize: 13, color: T.inkDim }}>{hint}</p>}
+      {children}
+    </section>
+  );
+}
+
+function List({ items, mono: m }: { items: string[]; mono?: boolean }) {
+  if (!items.length) return <p style={{ margin: 0, fontSize: 14, color: T.inkDim }}>None.</p>;
+  return (
+    <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 7 }}>
+      {items.map((s, i) => <li key={i} style={{ fontSize: m ? 12 : 14, lineHeight: 1.5, color: T.inkMuted, fontFamily: m ? mono : sans }}>{s}</li>)}
+    </ul>
+  );
+}
+
+function Centered({ children }: { children: React.ReactNode }) {
+  return <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: T.inkMuted, fontSize: 14, fontFamily: sans, textAlign: "center", padding: 24 }}>{children}</div>;
+}
+
+function modelName(id: string) {
+  return id.replace("claude-", "").replace(/-(\d)-(\d)$/, " $1.$2").replace(/^\w/, c => c.toUpperCase());
+}

@@ -140,3 +140,20 @@ vite.config.ts.timestamp-*
 
 .vercel
 .env*
+
+# Local Claude Code settings, worktrees and tool output (machine-specific, can hold secrets)
+.claude/settings.local.json
+.claude/worktrees/
+.playwright-mcp/
+.impeccable/
+
+# Private notes and binaries that must never reach this public repo
+/Porkbun.txt
+/*.zip
+/*.mp4
+/ClipFrom_*.md
+/ClipFrom_*.txt
+/ClipFrom_design/
+
+# Studio review bundles for local dev (contain real footage previews; never commit or deploy)
+public/studio-local/

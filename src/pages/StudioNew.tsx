@@ -4,11 +4,10 @@ import { toast } from "sonner";
 import AppShell from "@/components/layout/AppShell";
 import { T } from "@/lib/tokens";
 import { useCredits } from "@/lib/useCredits";
-import { loadIndex } from "@/lib/studioBundle";
 import {
-  type Style, type Model, type Project, MODELS, loadStyles, projectId, cleanPath, looksLikeFolder,
-  runCommand, fileName, downloadProject, savePending, fmtLen, shape, costText,
+  type Style, type Model, MODELS, projectId, cleanPath, looksLikeFolder, fmtLen, shape, costText,
 } from "@/lib/studioProject";
+import { type DeviceRow, loadStyles, listProjects, listDevices, createProject, budgetFor } from "@/lib/studioApi";
 
 const mono = '"Geist Mono", "Fira Mono", monospace';
 const sans = '"Geist", system-ui, sans-serif';
@@ -18,7 +17,7 @@ const NOTES_HINT: Record<string, string> = {
   talk: "What the video is about, the sponsor and what they want said, lines that must stay, anything to cut.",
 };
 
-// New Studio project: pick a style, describe the shoot, hand it to the PC.
+// New Studio project: pick a style, describe the shoot, queue the AI plan for the paired PC.
 export default function StudioNew() {
   const navigate = useNavigate();
   const { isAdmin, loaded } = useCredits();
@@ -32,19 +31,19 @@ export default function StudioNew() {
   const [names, setNames] = useState("");
   const [model, setModel] = useState<Model>("opus");
   const [tried, setTried] = useState(false);
-  const [made, setMade] = useState<Project | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [devices, setDevices] = useState<DeviceRow[] | null>(null);
   const shootRef = useRef<HTMLElement>(null);
-  const runRef = useRef<HTMLElement>(null);
   const reduce = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const reveal = (el: HTMLElement | null) => el?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
   // bring the next step into view when it appears (it starts below the fold on phones)
   useEffect(() => { if (styleId) reveal(shootRef.current); }, [styleId]);
-  useEffect(() => { if (made) reveal(runRef.current); }, [made]);
 
   useEffect(() => {
     if (!isAdmin) return;
     loadStyles().then(setStyles).catch(() => setStyles([]));
-    loadIndex().then(rows => setExisting(new Set(rows.map(r => r.id)))).catch(() => {});
+    listProjects().then(rows => setExisting(new Set(rows.map(r => r.slug)))).catch(() => {});
+    listDevices().then(setDevices).catch(() => setDevices([]));
   }, [isAdmin]);
 
   const style = styles?.find(s => s.id === styleId) ?? null;
@@ -60,23 +59,27 @@ export default function StudioNew() {
   const pick = (s: Style) => {
     setStyleId(s.id);
     setDeliverable(s.deliverables.length === 1 ? s.deliverables[0].id : (s.deliverables.find(d => d.id === deliverable)?.id ?? null));
-    setMade(null);
   };
 
-  const create = () => {
+  const budget = dl ? budgetFor(dl.cost[model]?.usd) : null;
+
+  const create = async () => {
     setTried(true);
-    if (!ok || !style || !dl) { toast.error(!dl ? "Pick a format first." : "Fill in the highlighted fields."); return; }
-    const p: Project = {
-      schema: "kv.project/1", id, name: name.trim(), style: style.id, deliverable: dl.id, footage: path, model,
-      notes: notes.trim(), names: names.trim(), exclude: [], created: new Date().toISOString(),
-    };
-    downloadProject(p);
-    savePending({ id, name: p.name, style: style.name, deliverable: dl.id, created: p.created });
-    setMade(p);
+    if (!ok || !style || !dl || budget === null) { toast.error(!dl ? "Pick a format first." : "Fill in the highlighted fields."); return; }
+    if (existing.has(id)) { toast.error("You already have a project with this name and format. Rename this one."); return; }
+    setBusy(true);
+    try {
+      const pid = await createProject({
+        slug: id, name: name.trim(), style: style.id, deliverable: dl.id, model,
+        footage_path: path, notes: notes.trim(), names: names.trim(),
+      }, budget);
+      toast.success("Queued for your PC");
+      navigate(`/studio/p/${pid}`);
+    } catch (e) {
+      toast.error((e as Error).message);
+      setBusy(false);
+    }
   };
-
-  const copy = (text: string) =>
-    navigator.clipboard.writeText(text).then(() => toast.success("Command copied"), () => toast.error("Couldn't copy. Select the text instead."));
 
   const costs = useMemo(() => dl ? { opus: dl.cost.opus, sonnet: dl.cost.sonnet } : null, [dl]);
 
@@ -90,7 +93,8 @@ export default function StudioNew() {
         .sn-btn { padding: 7px 12px; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 8px; font-size: 13px; font-weight: 600; color: ${T.inkMuted}; cursor: pointer; font-family: ${sans}; transition: all 0.15s; }
         .sn-btn:hover { background: ${T.accentSubtle}; border-color: ${T.accentBorder}; color: ${T.accent}; }
         .sn-primary { padding: 10px 18px; background: ${T.accent}; border: none; border-radius: 9px; font-size: 14px; font-weight: 600; color: oklch(15% 0.02 280); cursor: pointer; font-family: ${sans}; }
-        .sn-primary:hover { filter: brightness(1.08); }
+        .sn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+        .sn-primary:disabled { opacity: 0.6; cursor: progress; }
         .sn-styles { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
         .sn-card { text-align: left; padding: 18px 18px 16px; background: ${T.surface}; border: 1px solid ${T.borderSoft}; border-radius: 12px; cursor: pointer; color: inherit; font: inherit; transition: border-color 0.15s, background 0.15s; display: flex; flex-direction: column; gap: 10px; }
         .sn-card:hover { border-color: oklch(100% 0 0 / 0.14); }
@@ -133,7 +137,9 @@ export default function StudioNew() {
             {styles === null ? <p style={{ color: T.inkDim, fontSize: 14 }}>Loading styles…</p>
               : styles.length === 0 ? (
                 <div style={{ maxWidth: 560, padding: "18px 20px", borderRadius: 12, background: T.surface, border: `1px solid ${T.borderSoft}`, fontSize: 14, lineHeight: 1.55, color: T.inkMuted }}>
-                  No styles found. On your PC, run <code style={{ fontFamily: mono, fontSize: 12, color: T.ink }}>venv\Scripts\python -m kv.studio styles</code> in the toolkit folder.
+                  No styles yet. They come from your PC:{" "}
+                  <button className="sn-btn" onClick={() => navigate("/studio/pc")} style={{ padding: "3px 8px", fontSize: 12.5 }}>pair your PC</button>{" "}
+                  and start its agent, and it sends its styles here.
                 </div>
               ) : (
                 <div className="sn-styles" role="radiogroup" aria-labelledby="sn-s1">
@@ -179,7 +185,7 @@ export default function StudioNew() {
                   <span className="sn-label" id="sn-fmt">Format</span>
                   <div role="radiogroup" aria-labelledby="sn-fmt" style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
                     {style.deliverables.map(d => (
-                      <button key={d.id} className="sn-opt" role="radio" aria-checked={d.id === deliverable} onClick={() => { setDeliverable(d.id); setMade(null); }}>
+                      <button key={d.id} className="sn-opt" role="radio" aria-checked={d.id === deliverable} onClick={() => { setDeliverable(d.id); }}>
                         <span style={{ display: "block", fontSize: 14, fontWeight: 500, color: T.ink, textTransform: "capitalize" }}>{d.id}</span>
                         <span style={{ display: "block", marginTop: 3, fontSize: 12.5, color: T.inkMuted }}>
                           {shape(d.size)} · {d.platforms.join(", ")}{d.target_s ? ` · ${fmtLen(d.target_s[0])}–${fmtLen(d.target_s[1])}` : ""}
@@ -194,16 +200,16 @@ export default function StudioNew() {
               <div>
                 <label className="sn-label" htmlFor="sn-name">Project name</label>
                 <input id="sn-name" className="sn-input" value={name} placeholder={style.engine === "montage" ? "Four Kings" : "Runable walkthrough"}
-                  aria-invalid={tried && !!errors.name} onChange={e => { setName(e.target.value); setMade(null); }} />
+                  aria-invalid={tried && !!errors.name} onChange={e => { setName(e.target.value); }} />
                 {tried && errors.name ? <p className="sn-err">{errors.name}</p>
-                  : id && existing.has(id) ? <p className="sn-hint" style={{ color: T.amber }}>A draft called {id} already exists. Running this replaces it.</p>
+                  : id && existing.has(id) ? <p className="sn-hint" style={{ color: T.amber }}>You already have a project called {name.trim()} in this format. Pick another name.</p>
                   : null}
               </div>
 
               <div>
                 <label className="sn-label" htmlFor="sn-footage">Footage folder on your PC</label>
                 <input id="sn-footage" className="sn-input mono" value={footage} spellCheck={false} placeholder="C:\Users\you\Videos\Four Kings"
-                  aria-invalid={tried && !!errors.footage} aria-describedby="sn-footage-hint" onChange={e => { setFootage(e.target.value); setMade(null); }} />
+                  aria-invalid={tried && !!errors.footage} aria-describedby="sn-footage-hint" onChange={e => { setFootage(e.target.value); }} />
                 {tried && errors.footage ? <p className="sn-err">{errors.footage}</p> : (
                   <p className="sn-hint" id="sn-footage-hint">
                     In File Explorer, right-click the folder and choose Copy as path. Raw footage stays on your PC; only the plan and a small preview come back here.
@@ -213,7 +219,7 @@ export default function StudioNew() {
 
               <div>
                 <label className="sn-label" htmlFor="sn-notes">Notes for the AI <span style={{ color: T.inkDim, fontWeight: 400 }}>(optional)</span></label>
-                <textarea id="sn-notes" className="sn-input" value={notes} placeholder={NOTES_HINT[style.engine]} onChange={e => { setNotes(e.target.value); setMade(null); }} />
+                <textarea id="sn-notes" className="sn-input" value={notes} placeholder={NOTES_HINT[style.engine]} onChange={e => { setNotes(e.target.value); }} />
                 <p className="sn-hint">
                   {style.has_voiceover
                     ? "Facts help most: the AI drafts the voiceover from them and flags anything it couldn't check."
@@ -223,7 +229,7 @@ export default function StudioNew() {
 
               <div>
                 <label className="sn-label" htmlFor="sn-names">Names it might mishear <span style={{ color: T.inkDim, fontWeight: 400 }}>(optional)</span></label>
-                <input id="sn-names" className="sn-input" value={names} placeholder="Runable, Claude, Lovable" onChange={e => { setNames(e.target.value); setMade(null); }} />
+                <input id="sn-names" className="sn-input" value={names} placeholder="Runable, Claude, Lovable" onChange={e => { setNames(e.target.value); }} />
                 <p className="sn-hint">Helps the transcriber spell people, places and products right.</p>
               </div>
 
@@ -231,7 +237,7 @@ export default function StudioNew() {
                 <span className="sn-label" id="sn-model">AI model</span>
                 <div role="radiogroup" aria-labelledby="sn-model" style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
                   {MODELS.map(m => (
-                    <button key={m.id} className="sn-opt" role="radio" aria-checked={m.id === model} onClick={() => { setModel(m.id); setMade(null); }}>
+                    <button key={m.id} className="sn-opt" role="radio" aria-checked={m.id === model} onClick={() => { setModel(m.id); }}>
                       <span style={{ display: "block", fontSize: 14, fontWeight: 500, color: T.ink }}>{m.label}</span>
                       <span style={{ display: "block", marginTop: 3, fontFamily: mono, fontSize: 12, color: T.inkMuted }}>
                         {costs ? costText(costs[m.id]) : "pick a format"}
@@ -239,40 +245,29 @@ export default function StudioNew() {
                     </button>
                   ))}
                 </div>
-                <p className="sn-hint">Billed to your Anthropic API key. Costs are the highest from earlier runs of this style; the PC asks before it spends anything.</p>
+                <p className="sn-hint">Billed to your Anthropic API key on your PC. Costs are the highest from earlier runs of this style.</p>
               </div>
 
-              <div>
-                <button className="sn-primary" onClick={create}>Download project file</button>
+              {devices && devices.length === 0 && (
+                <div role="note" style={{ padding: "12px 14px", borderRadius: 10, border: "1px solid oklch(80% 0.15 75 / 0.35)", background: "oklch(80% 0.15 75 / 0.06)", fontSize: 13.5, lineHeight: 1.55, color: T.inkMuted }}>
+                  <span style={{ color: T.amber, fontWeight: 600 }}>No PC paired yet.</span> The project will wait until you{" "}
+                  <button className="sn-btn" onClick={() => navigate("/studio/pc")} style={{ padding: "3px 8px", fontSize: 12.5 }}>pair a PC</button> and start its agent.
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+                <button className="sn-primary" onClick={create} disabled={busy} aria-busy={busy}>
+                  {busy ? "Queuing…" : budget !== null ? `Plan it · approve up to $${budget.toFixed(2)}` : "Plan it"}
+                </button>
+                {budget !== null && (
+                  <p className="sn-hint" style={{ margin: 0, maxWidth: 340 }}>
+                    This click approves one AI planning call. Your PC won't run it if earlier runs of this style cost more.
+                  </p>
+                )}
               </div>
             </section>
           )}
 
-          {/* 3. run */}
-          {made && (
-            <section ref={runRef} aria-labelledby="sn-s3" aria-live="polite" style={{ scrollMarginTop: 16,  maxWidth: 640, padding: "20px 22px", borderRadius: 12, background: T.surface, border: `1px solid ${T.borderSoft}` }}>
-              <h2 id="sn-s3" className="sn-step"><span>3</span>Run it on your PC</h2>
-              <p style={{ margin: "0 0 14px", fontSize: 14, lineHeight: 1.55, color: T.inkMuted }}>
-                <span style={{ fontFamily: mono, fontSize: 12.5, color: T.ink }}>{fileName(made.id)}</span> is in your Downloads.
-                Open a terminal in the Claude-Video-Toolkit folder and run:
-              </p>
-              <div style={{ display: "flex", alignItems: "stretch", gap: 8, flexWrap: "wrap" }}>
-                <code style={{ flex: "1 1 320px", padding: "10px 12px", background: T.bgDeep, border: `1px solid ${T.borderSoft}`, borderRadius: 8, fontFamily: mono, fontSize: 12.5, color: T.ink, overflowX: "auto", whiteSpace: "nowrap" }}>
-                  {runCommand(made.id)}
-                </code>
-                <button className="sn-btn" onClick={() => copy(runCommand(made.id))}>Copy</button>
-              </div>
-              <ol style={{ margin: "16px 0 0", paddingLeft: 20, fontSize: 13.5, lineHeight: 1.65, color: T.inkMuted }}>
-                <li>Builds a brief of the footage. The first time, it transcribes on your GPU, which takes a few minutes.</li>
-                <li>Asks {MODELS.find(m => m.id === made.model)?.label} to plan the edit. It checks with you before the paid call.</li>
-                <li>Renders a small preview and adds the draft to Studio.</li>
-              </ol>
-              <div style={{ display: "flex", gap: 10, marginTop: 18, flexWrap: "wrap" }}>
-                <button className="sn-btn" onClick={() => navigate("/studio")}>Back to Studio</button>
-                <button className="sn-btn" onClick={() => downloadProject(made)}>Download again</button>
-              </div>
-            </section>
-          )}
         </div>
       </div>
     </AppShell>

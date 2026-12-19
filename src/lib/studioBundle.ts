@@ -1,8 +1,6 @@
-// ClipFrom Studio: review bundles written by the local toolkit (kv/bundle.py, schema kv.bundle/1).
-// For now bundles are read from /studio-local (a gitignored dev folder); M3 moves them to
-// Supabase storage. Review edits are kept per bundle in localStorage until then.
-
-export const BUNDLE_ROOT = "/studio-local";
+// ClipFrom Studio: review bundles made by the PC (kv/bundle.py, schema kv.bundle/1), one per plan version.
+// They are stored in studio_plans.bundle; the preview and thumbnails sit in the private "studio" bucket
+// (see studioApi.loadPlanBundle). Review edits are kept per plan version in localStorage until sent.
 
 export interface HookOption { summary: string; source_moments: string; why: string }
 export interface VoLine { section: string; at: number; text: string; verify: string }
@@ -39,24 +37,11 @@ export interface Bundle {
   hook_options: HookOption[]; chosen_hook: number;
   vo_draft: VoLine[]; notes: string[]; fixes: string[]; issues: [string, string][];
   usage?: { model: string; cost_usd: number; seconds: number } | null;
+  urls?: Record<string, string>;    // signed URLs for proxy and thumbs, added when loaded
 }
 
-export interface BundleRow {
-  id: string; name: string; created: string; style: string | null; deliverable: string | null;
-  seconds: number | null; thumb: string | null; status: string;
-}
-
-export const assetUrl = (id: string, rel: string) => `${BUNDLE_ROOT}/${id}/${rel}`;
-
-async function getJson<T>(url: string): Promise<T | null> {
-  const r = await fetch(url, { cache: "no-store" });
-  // Vite's dev server answers unknown paths with index.html, so check the type too
-  if (!r.ok || !(r.headers.get("content-type") ?? "").includes("json")) return null;
-  return r.json();
-}
-
-export const loadIndex = async () => (await getJson<{ bundles: BundleRow[] }>(`${BUNDLE_ROOT}/index.json`))?.bundles ?? [];
-export const loadBundle = (id: string) => getJson<Bundle>(`${BUNDLE_ROOT}/${encodeURIComponent(id)}/bundle.json`);
+/** URL of a file in the bundle (the preview or a thumbnail). */
+export const asset = (b: Bundle, rel: string) => b.urls?.[rel] ?? "";
 
 // ---------------------------------------------------------------- review edits
 

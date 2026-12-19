@@ -1,14 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import AppShell from "@/components/layout/AppShell";
 import { T } from "@/lib/tokens";
 import { useCredits } from "@/lib/useCredits";
 import {
   type Bundle, type Review, type PlanItem, type ItemEdit,
-  loadBundle, loadReview, saveReview, emptyReview, assetUrl, isMontage,
+  loadReview, saveReview, emptyReview, asset, isMontage,
   itemSeconds, canTrim, editCount, exportReview, fmt, round, TRIM_STEP,
 } from "@/lib/studioBundle";
+import {
+  type ProjectRow, type PlanSummary, type JobRow, type DeviceRow,
+  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob,
+  budgetFor, online, LIVE, STATUS_LABEL, JOB_LABEL,
+} from "@/lib/studioApi";
 
 const mono = '"Geist Mono", "Fira Mono", monospace';
 const sans = '"Geist", system-ui, sans-serif';
@@ -16,11 +21,22 @@ const WPS = 2.7; // voiceover speaking rate used by the planner
 
 type Tab = "shots" | "hook" | "vo" | "notes";
 
+type LoadedBundle = Bundle & { planId: string; version: number };
+
+// One Studio project: its latest (or chosen) plan version to review, and the PC's jobs for it.
 export default function StudioReview() {
-  const { bundleId = "" } = useParams();
+  const { projectId = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const wantPlan = params.get("v") ?? undefined;
   const navigate = useNavigate();
   const { isAdmin, loaded } = useCredits();
-  const [bundle, setBundle] = useState<Bundle | null | undefined>(undefined);
+  const [project, setProject] = useState<ProjectRow | null | undefined>(undefined);
+  const [plans, setPlans] = useState<PlanSummary[]>([]);
+  const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [devices, setDevices] = useState<DeviceRow[]>([]);
+  const [budget, setBudget] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [bundle, setBundle] = useState<LoadedBundle | null | undefined>(undefined);
   const [review, setReview] = useState<Review>(emptyReview);
   const [tab, setTab] = useState<Tab>("shots");
   const [now, setNow] = useState(0);
@@ -29,10 +45,64 @@ export default function StudioReview() {
   const video = useRef<HTMLVideoElement>(null);
   const rowRefs = useRef<(HTMLLIElement | null)[]>([]);
 
+  // project, versions, jobs and PCs; polled while the PC is working on something
+  const refresh = useCallback(async () => {
+    const [p, pl, jb, dv] = await Promise.all([getProject(projectId), listPlans([projectId]), listJobs(projectId), listDevices()]);
+    setProject(p); setPlans(pl); setJobs(jb); setDevices(dv);
+    return { p, pl, jb };
+  }, [projectId]);
+
   useEffect(() => {
     if (!isAdmin) return;
-    loadBundle(bundleId).then(b => { setBundle(b); if (b) setReview(loadReview(b.id)); });
-  }, [bundleId, isAdmin]);
+    refresh().then(({ p }) => {
+      if (!p) return;
+      loadStyles().then(st => {
+        const dl = st.find(s => s.id === p.style)?.deliverables.find(d => d.id === p.deliverable);
+        setBudget(budgetFor(dl?.cost[p.model]?.usd));
+      }).catch(() => setBudget(budgetFor(null)));
+    }).catch(() => setProject(null));
+  }, [isAdmin, refresh]);
+
+  const liveJob = jobs.find(j => LIVE.includes(j.status)) ?? null;
+  const liveId = liveJob?.id;
+  useEffect(() => {
+    if (!liveId) return;
+    const t = setInterval(async () => {
+      const { jb } = await refresh().catch(() => ({ jb: null }));
+      const done = jb?.find(j => j.id === liveId);
+      if (!done || LIVE.includes(done.status)) return;
+      if (done.status === "done") {
+        const pid = done.result?.plan_id as string | undefined;
+        toast.success(`${JOB_LABEL[done.kind]} finished`);
+        if (pid && done.kind !== "final") setParams({ v: pid }, { replace: true });
+      } else if (done.status === "failed") toast.error(`${JOB_LABEL[done.kind]} failed`, { description: done.error ?? undefined });
+    }, 4000);
+    return () => clearInterval(t);
+  }, [liveId, refresh, setParams]);
+
+  // the plan version on screen: ?v=<plan id>, else the newest one
+  const planKey = wantPlan ?? plans[0]?.id;
+  useEffect(() => {
+    if (!isAdmin || project === undefined) return;
+    if (!planKey) { setBundle(null); return; }
+    loadPlanBundle(projectId, planKey).then(b => { setBundle(b); if (b) setReview(loadReview(b.id)); })
+      .catch(() => setBundle(null));
+  }, [isAdmin, project, projectId, planKey]);
+
+  const act = async (fn: () => Promise<void>, ok: string) => {
+    setBusy(true);
+    try { await fn(); toast.success(ok); await refresh(); }
+    catch (e) { toast.error((e as Error).message); }
+    finally { setBusy(false); }
+  };
+  const sendReview = () => bundle && act(() => queueJob(projectId, "review", bundle.planId, { review: exportReview(bundle, review) }),
+    "Changes sent. Your PC makes a new version with a fresh preview.");
+  const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId),
+    "Approved. Your PC renders the full-quality video.");
+  const replan = () => budget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: budget }), "Plan queued for your PC.");
+  const cancel = (j: JobRow) => act(() => cancelJob(j.id), "Cancelled");
+  const pcOnline = devices.some(online);
+  const lastFinal = jobs.find(j => j.kind === "final" && j.status === "done" && j.plan_id === bundle?.planId);
 
   const update = (fn: (r: Review) => Review) => setReview(prev => {
     const next = fn(prev);
@@ -99,27 +169,20 @@ export default function StudioReview() {
   const setItem = (i: number, fn: (e: ItemEdit) => ItemEdit) =>
     update(r => ({ ...r, items: { ...r.items, [i]: fn(r.items[i] ?? {}) } }));
 
-  const doExport = () => {
-    if (!bundle) return;
-    const data = exportReview(bundle, review);
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url; a.download = `${bundle.id}.review.json`; a.click();
-    URL.revokeObjectURL(url);
-    toast.success("Review saved to your Downloads", {
-      description: `On your PC: python -m kv.bundle apply ${bundle.id}.review.json --plan <the plan it came from>`,
-      duration: 10000,
-    });
-  };
-
   if (loaded && !isAdmin) return <AppShell><Centered>This page isn't available.</Centered></AppShell>;
-  if (!loaded || bundle === undefined) return <AppShell activePage="Studio"><Centered>Loading…</Centered></AppShell>;
-  if (bundle === null) return (
+  if (!loaded || project === undefined || (project && bundle === undefined)) return <AppShell activePage="Studio"><Centered>Loading…</Centered></AppShell>;
+  if (project === null) return (
     <AppShell activePage="Studio">
       <Centered>
-        <p style={{ marginBottom: 16 }}>We couldn't find that draft.</p>
+        <p style={{ marginBottom: 16 }}>We couldn't find that project.</p>
         <button className="sr-btn" onClick={() => navigate("/studio")}>Back to Studio</button>
       </Centered>
+    </AppShell>
+  );
+  if (!bundle) return (
+    <AppShell activePage="Studio">
+      <Waiting project={project} job={liveJob ?? jobs[0] ?? null} pcOnline={pcOnline} paired={devices.length > 0}
+        busy={busy} budget={budget} onCancel={cancel} onReplan={replan} onBack={() => navigate("/studio")} onPair={() => navigate("/studio/pc")} />
     </AppShell>
   );
 
@@ -135,6 +198,10 @@ export default function StudioReview() {
         .sr-btn { padding: 7px 12px; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 8px; font-size: 13px; font-weight: 600; color: ${T.inkMuted}; cursor: pointer; font-family: ${sans}; transition: all 0.15s; }
         .sr-btn:hover:not(:disabled) { background: ${T.accentSubtle}; border-color: ${T.accentBorder}; color: ${T.accent}; }
         .sr-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .sr-primary { padding: 8px 16px; background: ${T.accent}; border: none; border-radius: 9px; font-size: 14px; font-weight: 600; color: ${T.bgDeep}; cursor: pointer; font-family: ${sans}; box-shadow: 0 2px 12px oklch(72% 0.17 280 / 0.3); }
+        .sr-primary:hover:not(:disabled) { filter: brightness(1.08); }
+        .sr-primary:disabled { opacity: 0.6; cursor: progress; }
+        .sr-primary:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
         .sr-btn:focus-visible, .sr-step:focus-visible, .sr-tab:focus-visible, .sr-row-main:focus-visible, .sr-hook:focus-visible, .sr-time:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
         .sr-step { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 6px; color: ${T.inkMuted}; font-family: ${mono}; font-size: 14px; cursor: pointer; }
         .sr-step:hover:not(:disabled) { border-color: ${T.accentBorder}; color: ${T.accent}; }
@@ -181,7 +248,12 @@ export default function StudioReview() {
             </h1>
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
               {b.style && <span style={{ fontSize: 13, color: T.inkMuted }}>{b.style.name} · {b.plan.deliverable}</span>}
-              <Badge tone="amber">AI draft</Badge>
+              {plans.length > 1 ? (
+                <select aria-label="Plan version" value={bundle.planId} onChange={e => setParams({ v: e.target.value })}
+                  style={{ background: T.bgDeep, color: T.ink, border: `1px solid ${T.borderSoft}`, borderRadius: 6, padding: "2px 6px", fontFamily: mono, fontSize: 12 }}>
+                  {plans.map(p => <option key={p.id} value={p.id}>v{p.version} · {p.source === "ai" ? "AI draft" : "reviewed"}</option>)}
+                </select>
+              ) : <Badge tone="amber">AI draft</Badge>}
             </div>
           </div>
         </div>
@@ -194,28 +266,40 @@ export default function StudioReview() {
               </button>
             </>
           )}
-          <button
-            onClick={doExport}
-            title="Download your review as a file the toolkit can render from"
-            style={{
-              padding: "8px 16px", background: T.accent, border: "none", borderRadius: 9,
-              fontSize: 14, fontWeight: 600, color: T.bgDeep, cursor: "pointer", fontFamily: sans,
-              boxShadow: "0 2px 12px oklch(72% 0.17 280 / 0.3)",
-            }}
-          >
-            Export review
-          </button>
+          {liveJob ? (
+            <LiveJob job={liveJob} pcOnline={pcOnline} onCancel={() => cancel(liveJob)} busy={busy} />
+          ) : edits > 0 ? (
+            <button className="sr-primary" onClick={sendReview} disabled={busy}
+              title="Your PC applies these changes as a new version and renders a fresh preview">
+              Send {edits} change{edits !== 1 ? "s" : ""} to PC
+            </button>
+          ) : (
+            <button className="sr-primary" onClick={approve} disabled={busy}
+              title="Your PC renders this version at full quality into the footage folder">
+              Approve &amp; render final
+            </button>
+          )}
         </div>
       </div>
 
       {/* Body */}
       <div style={{ flex: 1, overflowY: "auto", padding: "22px clamp(16px, 3vw, 32px) 48px", fontFamily: sans }}>
+        {lastFinal && (
+          <div role="status" style={{ marginBottom: 18, padding: "12px 14px", borderRadius: 10, background: T.surface, border: `1px solid ${T.borderSoft}`, fontSize: 13.5, lineHeight: 1.55, color: T.inkMuted }}>
+            <span style={{ color: T.green, fontWeight: 600 }}>Final rendered.</span>{" "}
+            <span style={{ fontFamily: mono, fontSize: 12.5, color: T.ink }}>{String(lastFinal.result?.output ?? "")}</span>
+            {(() => {
+              const issues = ((lastFinal.result?.qa as { issues?: string[] } | undefined)?.issues) ?? [];
+              return issues.length ? <span style={{ display: "block", color: T.amber }}>Check: {issues.join("; ")}</span> : <span style={{ display: "block" }}>Quality check passed.</span>;
+            })()}
+          </div>
+        )}
         <div className="sr-grid">
           {/* Left: player, strip, readouts */}
           <div className="sr-left">
             <video
               ref={video}
-              src={assetUrl(b.id, b.proxy)}
+              src={asset(b, b.proxy)}
               controls playsInline preload="metadata"
               onTimeUpdate={e => setNow(e.currentTarget.currentTime)}
               onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
@@ -364,7 +448,7 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
     <li ref={rowRef} className={`sr-row${active ? " active" : ""}${dropped ? " dropped" : ""}`}>
       <button className="sr-row-main" onClick={onSeek} aria-label={`Play shot ${i + 1} from ${fmt(t.start)}`}>
         <img
-          src={assetUrl(b.id, t.thumb)} alt="" loading="lazy"
+          src={asset(b, t.thumb)} alt="" loading="lazy"
           style={{ width: vertical ? 50 : 96, height: vertical ? 89 : 54, objectFit: "cover", borderRadius: 6, flexShrink: 0, background: T.surface }}
         />
         <div style={{ minWidth: 0, flex: 1 }}>
@@ -563,4 +647,65 @@ function Centered({ children }: { children: React.ReactNode }) {
 
 function modelName(id: string) {
   return id.replace("claude-", "").replace(/-(\d)-(\d)$/, " $1.$2").replace(/^\w/, c => c.toUpperCase());
+}
+
+function LiveJob({ job, pcOnline, onCancel, busy }: { job: JobRow; pcOnline: boolean; onCancel: () => void; busy: boolean }) {
+  const waiting = job.status === "queued";
+  return (
+    <div role="status" aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 10, fontFamily: sans }}>
+      <span style={{ width: 8, height: 8, borderRadius: 99, background: waiting && !pcOnline ? T.amber : T.accent, flexShrink: 0 }} aria-hidden="true" />
+      <span style={{ fontSize: 13, color: T.inkMuted }}>
+        <span style={{ color: T.ink, fontWeight: 500 }}>{JOB_LABEL[job.kind]}:</span>{" "}
+        {waiting ? (pcOnline ? "your PC picks this up in a moment" : "waiting for your PC to come online") : job.progress ?? "starting"}
+      </span>
+      <button className="sr-btn" onClick={onCancel} disabled={busy}>Cancel</button>
+    </div>
+  );
+}
+
+function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onReplan, onBack, onPair }: {
+  project: ProjectRow; job: JobRow | null; pcOnline: boolean; paired: boolean; busy: boolean; budget: number | null;
+  onCancel: (j: JobRow) => void; onReplan: () => void; onBack: () => void; onPair: () => void;
+}) {
+  const live = job && LIVE.includes(job.status);
+  const failed = !live && (project.status === "failed" || job?.status === "failed" || job?.status === "cancelled");
+  return (
+    <div style={{ flex: 1, overflowY: "auto", padding: "28px clamp(16px, 3vw, 32px)", fontFamily: sans }}>
+      <style>{`
+        .sr-btn { padding: 7px 12px; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 8px; font-size: 13px; font-weight: 600; color: ${T.inkMuted}; cursor: pointer; font-family: ${sans}; }
+        .sr-btn:hover:not(:disabled) { background: ${T.accentSubtle}; border-color: ${T.accentBorder}; color: ${T.accent}; }
+        .sr-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .sr-btn:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
+      `}</style>
+      <div style={{ maxWidth: 600 }}>
+        <button className="sr-btn" onClick={onBack} style={{ marginBottom: 18 }}>Back to Studio</button>
+        <h1 style={{ fontSize: 20, fontWeight: 500, color: T.ink, margin: "0 0 4px" }}>{project.name}</h1>
+        <p style={{ margin: "0 0 20px", fontSize: 13.5, color: T.inkMuted }}>{project.style} · {project.deliverable} · Claude {project.model}</p>
+        <div role="status" aria-live="polite" style={{ padding: "18px 20px", borderRadius: 12, background: T.surface, border: `1px solid ${T.borderSoft}` }}>
+          <p style={{ margin: "0 0 6px", fontFamily: mono, fontSize: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em", color: failed ? T.red : T.amber }}>
+            {failed ? (job?.status === "cancelled" ? "cancelled" : "failed") : STATUS_LABEL[project.status]}
+          </p>
+          {live && job && (
+            <p style={{ margin: "0 0 14px", fontSize: 14.5, lineHeight: 1.55, color: T.ink }}>
+              {job.status === "queued"
+                ? !paired ? "Waiting for a PC. Pair one and start its agent to begin."
+                  : pcOnline ? "Your PC picks this up in a moment."
+                  : "Waiting for your PC. Start the agent on it: venv\\Scripts\\python -m kv.agent"
+                : job.progress ?? "Starting…"}
+            </p>
+          )}
+          {failed && (
+            <p style={{ margin: "0 0 14px", fontSize: 14, lineHeight: 1.55, color: T.inkMuted }}>
+              {job?.error ?? project.status_note ?? "The PC stopped before making a draft."}
+            </p>
+          )}
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            {live && job && <button className="sr-btn" onClick={() => onCancel(job)} disabled={busy}>Cancel</button>}
+            {!paired && <button className="sr-btn" onClick={onPair}>Pair a PC</button>}
+            {failed && budget !== null && <button className="sr-btn" onClick={onReplan} disabled={busy}>Plan again · approve up to ${budget.toFixed(2)}</button>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }

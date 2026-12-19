@@ -42,6 +42,7 @@ import ClipReview from "./pages/ClipReview";
 import HighlightPicker from "./pages/HighlightPicker";
 import Admin from "./pages/Admin";
 import StudioDrafts from "./pages/StudioDrafts";
+import StudioNew from "./pages/StudioNew";
 import StudioReview from "./pages/StudioReview";
 import NotFound from "./pages/NotFound";
 
@@ -68,6 +69,7 @@ const App = () => (
             <Route path="/review/:projectId" element={<ProtectedRoute><ClipReview /></ProtectedRoute>} />
             <Route path="/highlight-picker/:projectId" element={<ProtectedRoute><HighlightPicker /></ProtectedRoute>} />
             <Route path="/studio" element={<ProtectedRoute><StudioDrafts /></ProtectedRoute>} />
+            <Route path="/studio/new" element={<ProtectedRoute><StudioNew /></ProtectedRoute>} />
             <Route path="/studio/drafts/:bundleId" element={<ProtectedRoute><StudioReview /></ProtectedRoute>} />
             <Route path="/studio/:projectId" element={<ProtectedRoute><Studio /></ProtectedRoute>} />
             <Route path="/settings" element={<ProtectedRoute><Settings /></ProtectedRoute>} />

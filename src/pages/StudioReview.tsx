@@ -7,8 +7,9 @@ import { T } from "@/lib/tokens";
 import { useCredits } from "@/lib/useCredits";
 import {
   type Bundle, type Review, type PlanItem, type ItemEdit,
-  loadReview, saveReview, emptyReview, asset, isMontage,
-  itemSeconds, canTrim, editCount, exportReview, fmt, round, TRIM_STEP,
+  loadReview, saveReview, emptyReview, asset, isMontage, hasLength,
+  itemSeconds, canTrim, editCount, exportReview, fmt, round, TRIM_STEP, transOf, type Trans,
+  voLen,
 } from "@/lib/studioBundle";
 import {
   type ProjectRow, type PlanSummary, type JobRow, type DeviceRow,
@@ -459,13 +460,16 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
 }) {
   const t = b.timeline[i];
   const dropped = !!e?.drop;
-  const photo = isMontage(it) && it.kind === "photo";
+  const photo = hasLength(it);       // photos and menu cards: one Length control, no start point
   const secs = itemSeconds(it, { ...e, drop: false });
   const changed = !!(e?.dIn || e?.dOut);
+  const trans = transOf(it, e);
+  const transChanged = e?.trans !== undefined;
   const step = (which: "dIn" | "dOut", d: number) => onEdit(x => ({ ...x, [which]: round((x[which] ?? 0) + d) || undefined }));
   const src = isMontage(it) ? it.src : it.voice.src ?? "silent";
   const span = isMontage(it)
-    ? photo ? `photo ${it.src}` : `${it.src} ${(it.in ?? 0).toFixed(2)}–${(it.out ?? 0).toFixed(2)}s`
+    ? it.kind === "card" ? `menu card ${it.src} over ${it.bg ?? "?"}`
+      : photo ? `photo ${it.src}` : `${it.src} ${(it.in ?? 0).toFixed(2)}–${(it.out ?? 0).toFixed(2)}s`
     : `${src} ${it.voice.in.toFixed(2)}–${it.voice.out.toFixed(2)}s · ${it.layout}`;
 
   return (
@@ -485,8 +489,11 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
           <p className="sr-note" style={{ margin: "0 0 5px", fontSize: 14, lineHeight: 1.4, color: T.ink }}>{it.note || "—"}</p>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <Mini>{span}</Mini>
+            {trans && <Mini tone={transChanged ? "amber" : undefined}>{trans === "whip" ? "whip in" : "zoom in"}</Mini>}
+            {!trans && transChanged && <Mini tone="amber">hard cut</Mini>}
             {isMontage(it) && <Mini>{it.grade}</Mini>}
             {isMontage(it) && it.pan && <Mini>pan</Mini>}
+            {isMontage(it) && it.spread && <Mini>spread</Mini>}
             {isMontage(it) && !!it.push && <Mini>{it.push > 0 ? "push in" : "pull out"} {Math.round(Math.abs(it.push) * 100)}%</Mini>}
             {e?.dIn ? <Mini tone="amber">start {e.dIn > 0 ? "+" : ""}{e.dIn.toFixed(1)}s</Mini> : null}
             {e?.dOut ? <Mini tone="amber">end {e.dOut > 0 ? "+" : ""}{e.dOut.toFixed(1)}s</Mini> : null}
@@ -505,6 +512,23 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
               minusOk={canTrim(it, e, "dOut", -TRIM_STEP)} plusOk={canTrim(it, e, "dOut", TRIM_STEP)}
               minusLabel={`End shot ${i + 1} earlier`} plusLabel={`End shot ${i + 1} later`} />
           </>
+        )}
+        {!dropped && isMontage(it) && i > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3 }}>
+            <label htmlFor={`trans-${i}`} style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", color: T.inkDim, textTransform: "uppercase" }}>Into</label>
+            <select
+              id={`trans-${i}`} value={trans ?? ""} aria-label={`Transition into shot ${i + 1}`}
+              onChange={ev => {
+                const v = ev.target.value as Trans | "";
+                onEdit(x => ({ ...x, trans: v === (it.trans ?? "") ? undefined : v }));
+              }}
+              style={{ padding: "4px 6px", borderRadius: 7, background: T.bgDeep, color: T.ink, border: "1px solid oklch(100% 0 0 / 0.1)", fontSize: 12 }}
+            >
+              <option value="">Cut</option>
+              <option value="whip">Whip</option>
+              <option value="zoom">Zoom</option>
+            </select>
+          </div>
         )}
         <button className="sr-btn" style={{ minWidth: 72 }} onClick={() => onEdit(x => ({ ...x, drop: !x.drop || undefined }))}>
           {dropped ? "Restore" : "Drop"}
@@ -543,7 +567,7 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
         <div style={{ position: "absolute", left: 0, width: pct(hookMax), top: 0, height: 8, borderTop: `1px solid ${T.inkDim}`, borderLeft: `1px solid ${T.inkDim}`, borderRight: `1px solid ${T.inkDim}` }} />
         <span style={{ position: "absolute", left: 4, top: -2, fontFamily: mono, fontSize: 9, fontWeight: 700, color: T.inkDim, background: T.bgDeep, padding: "0 3px" }}>HOOK</span>
         {b.vo ? b.vo.lines.map((l, i) => (
-          <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: pct(l.out - l.in), height: 6, background: "oklch(75% 0.17 75 / 0.55)", borderRadius: 2 }} />
+          <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: pct(voLen(l)), height: 6, background: "oklch(75% 0.17 75 / 0.55)", borderRadius: 2 }} />
         )) : b.vo_draft.map((l, i) => (
           <div key={i} style={{ position: "absolute", left: pct(l.at), top: 4, width: 2, height: 8, background: T.amber, borderRadius: 1 }} />
         ))}
@@ -557,7 +581,7 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
         {b.timeline.map((t, i) => {
           const it = b.plan.items[i];
           const dropped = review.items[i]?.drop;
-          const photo = isMontage(it) && it.kind === "photo";
+          const photo = hasLength(it);
           return (
             <div key={i} title={`${fmt(t.start)} ${it.note ?? ""}`} style={{
               width: pct(t.end - t.start), flexShrink: 0, borderRight: `1px solid ${T.bgDeep}`,
@@ -646,7 +670,7 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, on
       </p>
       {lines.map((l, i) => {
         const t = take(b.vo_draft[i].text);
-        const secs = t ? t.out - t.in : words(l.text) / WPS;
+        const secs = t ? voLen(t) : words(l.text) / WPS;
         const at = t ? t.at : l.at;
         const next = lines[i + 1] ? (take(b.vo_draft[i + 1].text)?.at ?? lines[i + 1].at) : undefined;
         const overlaps = next !== undefined && at + secs > next - (t ? GAP : 0) + 0.01; // placed lines keep a small gap, as on the PC
@@ -664,7 +688,7 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, on
               </span>
               {placed && !t && <Badge tone="amber">Not found in the take</Badge>}
               {moved && <Badge tone="neutral">Moved from {fmt(l.at)} to fit</Badge>}
-              {early && <Badge tone="red">Starts inside the hook</Badge>}
+              {early && <Badge tone="amber">In the hook: OK if the line itself hooks</Badge>}
               {edited && <button className="sr-btn" style={{ padding: "3px 8px", fontSize: 12 }} onClick={() => onText(i, b.vo_draft[i].text)}>Undo edit</button>}
             </div>
             <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(at)}`} />

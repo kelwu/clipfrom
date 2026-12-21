@@ -7,14 +7,24 @@ export interface VoLine { section: string; at: number; text: string; verify: str
 /** A recorded take, cut into lines and placed on the edit by the PC (kv.voalign). */
 export interface PlacedVo {
   file: string;                                            // take file name (the path stays on the PC)
-  lines: { in: number; out: number; at: number; text: string }[];
+  lines: PlacedLine[];
   issues: string[];
 }
+/** in/out is the line's span in the take; pieces, when present, are laid end to end (long pauses shrunk). */
+export interface PlacedLine { in: number; out: number; at: number; text: string; pieces?: [number, number][] }
+/** Seconds a placed line runs on the timeline. */
+export const voLen = (l: PlacedLine): number =>
+  l.pieces?.length ? l.pieces.reduce((s, [a, b]) => s + b - a, 0) : l.out - l.in;
 export interface MontageItem {
-  section?: string; kind: "video" | "photo"; src: string;
+  section?: string; kind: "video" | "photo" | "card"; src: string;
   in?: number; out?: number; dur?: number;
   grade: string; push?: number; pan?: [number, number]; crop_y?: number; room_in?: number; note?: string;
+  trans?: Trans;                    // transition INTO this shot (montage)
+  // card: a photo (the menu) floating over a blurred video clip; it has a length (dur) like a photo
+  bg?: string; bg_in?: number; bg_len?: number; bg_grade?: string; crop?: [number, number]; scroll?: [number, number];
+  spread?: boolean;                 // one of the quick dish-spread shots (may be shorter than the usual minimum)
 }
+export type Trans = "whip" | "zoom";
 export interface TalkItem {
   section?: string; layout: string;
   voice: { src: string | null; in: number; out: number };
@@ -51,7 +61,8 @@ export const asset = (b: Bundle, rel: string) => b.urls?.[rel] ?? "";
 
 // ---------------------------------------------------------------- review edits
 
-export interface ItemEdit { drop?: boolean; dIn?: number; dOut?: number }
+/** trans: "" = change to a hard cut, "whip"/"zoom" = change to that; absent = keep the plan's. */
+export interface ItemEdit { drop?: boolean; dIn?: number; dOut?: number; trans?: Trans | "" }
 export interface Review {
   items: Record<number, ItemEdit>;
   hook: number | null;              // null = keep the AI's pick
@@ -67,12 +78,14 @@ export function loadReview(id: string): Review {
 export const saveReview = (id: string, r: Review) => localStorage.setItem(key(id), JSON.stringify(r));
 
 export const isMontage = (it: PlanItem): it is MontageItem => "kind" in it;
+/** Photos and cards have a length (dur) instead of in/out points. */
+export const hasLength = (it: PlanItem): boolean => isMontage(it) && it.kind !== "video";
 
 /** Seconds an item lasts in the edit, after trims. */
 export function itemSeconds(it: PlanItem, e?: ItemEdit): number {
   if (e?.drop) return 0;
   const dIn = e?.dIn ?? 0, dOut = e?.dOut ?? 0;
-  if (isMontage(it)) return it.kind === "photo" ? (it.dur ?? 0) + dOut : (it.out ?? 0) + dOut - ((it.in ?? 0) + dIn);
+  if (isMontage(it)) return hasLength(it) ? (it.dur ?? 0) + dOut : (it.out ?? 0) + dOut - ((it.in ?? 0) + dIn);
   return it.voice.out + dOut - (it.voice.in + dIn);
 }
 
@@ -96,23 +109,39 @@ export function canTrim(it: PlanItem, e: ItemEdit | undefined, which: "dIn" | "d
 export const round = (x: number) => Math.round(x * 1000) / 1000;
 
 export function editCount(r: Review, b: Bundle): number {
-  const items = Object.values(r.items).filter(e => e.drop || e.dIn || e.dOut).length;
+  const items = Object.values(r.items).filter(e => e.drop || e.dIn || e.dOut || e.trans !== undefined).length;
   const vo = Object.entries(r.vo).filter(([i, t]) => t !== b.vo_draft[+i]?.text).length;
   return items + vo + (r.hook !== null && r.hook !== b.chosen_hook ? 1 : 0);
+}
+
+/** The transition into a shot after review edits ("" or undefined = hard cut). */
+export function transOf(it: PlanItem, e?: ItemEdit): Trans | undefined {
+  if (!isMontage(it)) return undefined;
+  const t = e?.trans !== undefined ? e.trans : it.trans;
+  return t || undefined;
 }
 
 /** The reviewed plan, ready for `python -m kv.bundle apply`. */
 export function exportReview(b: Bundle, r: Review) {
   const items: PlanItem[] = [];
   let carry = "";  // a dropped shot's section label moves to the next kept shot
+  let carryTrans: Trans | undefined;  // ... and so does the transition into it (a dropped dish opener keeps its whip)
   b.plan.items.forEach((orig, i) => {
     const e = r.items[i];
-    if (e?.drop) { if (orig.section) carry = orig.section; return; }
-    const it = carry && !orig.section ? { ...orig, section: carry } : orig;
+    const tr = transOf(orig, e);
+    if (e?.drop) { if (orig.section) carry = orig.section; if (tr) carryTrans = tr; return; }
+    let it: PlanItem = carry && !orig.section ? { ...orig, section: carry } : orig;
     carry = "";
+    if (isMontage(it)) {
+      // the shot's own edited/planned transition wins over one carried from a dropped shot; never on the first shot
+      const t = items.length === 0 ? undefined : (e?.trans !== undefined || (isMontage(orig) && orig.trans)) ? tr : carryTrans;
+      const { trans: _old, ...rest } = it;
+      it = t ? { ...rest, trans: t } : rest;
+    }
+    carryTrans = undefined;
     const dIn = e?.dIn ?? 0, dOut = e?.dOut ?? 0;
     if (isMontage(it)) {
-      items.push(it.kind === "photo"
+      items.push(hasLength(it)
         ? { ...it, dur: round((it.dur ?? 0) + dOut) }
         : { ...it, in: round((it.in ?? 0) + dIn), out: round((it.out ?? 0) + dOut) });
     } else {

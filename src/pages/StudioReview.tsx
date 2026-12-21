@@ -26,6 +26,21 @@ type Tab = "shots" | "hook" | "vo" | "notes";
 
 type LoadedBundle = Bundle & { planId: string; version: number };
 
+/** A voiced final's caption files (kv.captions): .srt text plus where the PC saved them. Never burned in. */
+type CaptionResult = { words?: string; phrases?: string; files?: { words?: string; phrases?: string }; error?: string };
+
+/** The PC's file name ("…\Popoca-v3 - Captions (phrases).srt"), or a fallback. */
+const srtName = (path: string | undefined, fallback: string) => path?.split(/[\\/]/).pop() || fallback;
+
+function downloadText(text: string, name: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/x-subrip;charset=utf-8" }));
+  const a = Object.assign(document.createElement("a"), { href: url, download: name });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // One Studio project: its latest (or chosen) plan version to review, and the PC's jobs for it.
 export default function StudioReview() {
   const { projectId = "" } = useParams();
@@ -311,6 +326,21 @@ export default function StudioReview() {
             {(() => {
               const issues = ((lastFinal.result?.qa as { issues?: string[] } | undefined)?.issues) ?? [];
               return issues.length ? <span style={{ display: "block", color: T.amber }}>Check: {issues.join("; ")}</span> : <span style={{ display: "block" }}>Quality check passed.</span>;
+            })()}
+            {(() => {
+              const caps = lastFinal.result?.captions as CaptionResult | undefined;
+              if (!caps?.words || !caps?.phrases) return null;
+              return (
+                <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 10 }}>
+                  <span>Captions (.srt, saved next to the video too):</span>
+                  <button className="sr-btn" onClick={() => downloadText(caps.words!, srtName(caps.files?.words, "Captions (word by word).srt"))}>
+                    Download word by word
+                  </button>
+                  <button className="sr-btn" onClick={() => downloadText(caps.phrases!, srtName(caps.files?.phrases, "Captions (phrases).srt"))}>
+                    Download phrases
+                  </button>
+                </span>
+              );
             })()}
           </div>
         )}

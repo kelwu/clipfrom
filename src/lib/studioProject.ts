@@ -39,3 +39,20 @@ export const shape = (size: [number, number]) =>
   size[1] > size[0] ? "Vertical 9:16" : size[0] === size[1] ? "Square" : "Landscape 16:9";
 export const costText = (c: CostHint | null) =>
   c ? `up to $${c.usd.toFixed(2)} · about ${Math.max(1, Math.round(c.seconds / 60))} min` : "no runs yet";
+
+// "What's this video about?": the creator's facts. The planner and every AI revision read them as facts to
+// follow over their own guesses (kv.studio.notes_for_planner). Stored in studio_projects.notes (max 4000).
+export const CONTEXT_MAX = 4000;
+export const CONTEXT_HINT: Record<string, string> = {
+  montage: [
+    "Where you went and when (e.g. Meat Carnival 2026, a food festival at Pier 70, SF, July 18)",
+    "Who you were with",
+    "What you ate or saw, in order: dishes, chefs, restaurants or stations",
+    "What to highlight, and anything to leave out",
+  ].join("\n"),
+  talk: [
+    "What the video is about and who it's for",
+    "The sponsor and what they want said, if any",
+    "Lines that must stay, and anything to cut",
+  ].join("\n"),
+};

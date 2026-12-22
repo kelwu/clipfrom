@@ -5,17 +5,12 @@ import AppShell from "@/components/layout/AppShell";
 import { T } from "@/lib/tokens";
 import { useCredits } from "@/lib/useCredits";
 import {
-  type Style, type Model, MODELS, projectId, cleanPath, looksLikeFolder, fmtLen, shape, costText,
+  type Style, type Model, MODELS, CONTEXT_HINT, CONTEXT_MAX, projectId, cleanPath, looksLikeFolder, fmtLen, shape, costText,
 } from "@/lib/studioProject";
 import { type DeviceRow, loadStyles, listProjects, listDevices, createProject, budgetFor } from "@/lib/studioApi";
 
 const mono = '"Geist Mono", "Fira Mono", monospace';
 const sans = '"Geist", system-ui, sans-serif';
-
-const NOTES_HINT: Record<string, string> = {
-  montage: "Restaurant name and city, the dishes in the order they came out, who you were with, anything to leave out.",
-  talk: "What the video is about, the sponsor and what they want said, lines that must stay, anything to cut.",
-};
 
 // New Studio project: pick a style, describe the shoot, queue the AI plan for the paired PC.
 export default function StudioNew() {
@@ -106,7 +101,7 @@ export default function StudioNew() {
         .sn-input:focus { outline: none; border-color: ${T.accentBorder}; box-shadow: 0 0 0 3px ${T.accentSubtle}; }
         .sn-input[aria-invalid="true"] { border-color: ${T.red}; }
         .sn-input.mono { font-family: ${mono}; font-size: 13px; }
-        textarea.sn-input { resize: vertical; min-height: 76px; }
+        textarea.sn-input { resize: vertical; min-height: 128px; }
         .sn-step { display: flex; align-items: baseline; gap: 10px; margin: 0 0 6px; font-size: 16px; font-weight: 500; color: ${T.ink}; }
         .sn-step span { font-family: ${mono}; font-size: 12px; color: ${T.inkDim}; }
         .sn-label { display: block; font-size: 13px; font-weight: 500; color: ${T.ink}; margin: 0 0 6px; }
@@ -207,6 +202,18 @@ export default function StudioNew() {
               </div>
 
               <div>
+                <label className="sn-label" htmlFor="sn-notes">What's this video about?</label>
+                <textarea id="sn-notes" className="sn-input" rows={6} maxLength={CONTEXT_MAX} value={notes}
+                  placeholder={CONTEXT_HINT[style.engine] ?? CONTEXT_HINT.montage} aria-describedby="sn-notes-hint"
+                  onChange={e => { setNotes(e.target.value); }} />
+                <p className="sn-hint" id="sn-notes-hint">
+                  {style.has_voiceover
+                    ? "The AI can see the footage but can't know where you were or who's who. It drafts the voiceover from these facts and flags anything it couldn't check. You can add to this later."
+                    : "The AI reads the transcript, so you only need what it can't hear. You can add to this later."}
+                </p>
+              </div>
+
+              <div>
                 <label className="sn-label" htmlFor="sn-footage">Footage folder on your PC</label>
                 <input id="sn-footage" className="sn-input mono" value={footage} spellCheck={false} placeholder="C:\Users\you\Videos\Four Kings"
                   aria-invalid={tried && !!errors.footage} aria-describedby="sn-footage-hint" onChange={e => { setFootage(e.target.value); }} />
@@ -215,16 +222,6 @@ export default function StudioNew() {
                     In File Explorer, right-click the folder and choose Copy as path. Raw footage stays on your PC; only the plan and a small preview come back here.
                   </p>
                 )}
-              </div>
-
-              <div>
-                <label className="sn-label" htmlFor="sn-notes">Notes for the AI <span style={{ color: T.inkDim, fontWeight: 400 }}>(optional)</span></label>
-                <textarea id="sn-notes" className="sn-input" value={notes} placeholder={NOTES_HINT[style.engine]} onChange={e => { setNotes(e.target.value); }} />
-                <p className="sn-hint">
-                  {style.has_voiceover
-                    ? "Facts help most: the AI drafts the voiceover from them and flags anything it couldn't check."
-                    : "The AI reads the transcript, so you only need what it can't hear."}
-                </p>
               </div>
 
               <div>

@@ -66,6 +66,12 @@ export interface NewProject {
   slug: string; name: string; style: string; deliverable: string; model: Model;
   footage_path: string; notes: string; names: string;
 }
+// The creator's context ("What's this video about?"). Owners may update notes (RLS + column grant).
+export async function saveNotes(projectId: string, notes: string) {
+  const r = await supabase.from("studio_projects").update({ notes }).eq("id", projectId);
+  if (r.error) throw new Error(r.error.message);
+}
+
 export async function createProject(p: NewProject, maxUsd: number): Promise<string> {
   const r = await supabase.from("studio_projects").insert(p).select("id").single();
   if (r.error) throw new Error(r.error.code === "23505" ? "You already have a project with this name and format." : r.error.message);

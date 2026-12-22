@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import AppShell from "@/components/layout/AppShell";
 import VoRecorder from "@/components/studio/VoRecorder";
 import { T } from "@/lib/tokens";
+import AboutVideo from "@/components/studio/AboutVideo";
 import { useCredits } from "@/lib/useCredits";
 import {
   type Bundle, type Review, type PlanItem, type ItemEdit,
@@ -22,7 +23,11 @@ const sans = '"Geist", system-ui, sans-serif';
 const WPS = 2.7; // voiceover speaking rate used by the planner
 const GAP = 0.15; // space the PC keeps between placed voiceover lines (kv.voalign GAP_MIN)
 
-type Tab = "shots" | "hook" | "vo" | "notes" | "ask";
+type Tab = "about" | "shots" | "hook" | "vo" | "notes" | "ask";
+
+// Sent as an AI revision when the creator saves new facts about the video ("About this video").
+const CONTEXT_NOTE = "I added or corrected the facts about this video (NOTES FROM THE CREATOR). Update the voiceover draft, "
+  + "section names and shot notes wherever those facts change them, and use the right names. Keep the cut otherwise the same.";
 
 type LoadedBundle = Bundle & { planId: string; version: number };
 
@@ -204,6 +209,13 @@ export default function StudioReview() {
     localStorage.removeItem(`studio-ask:${projectId}`);
     setAskNote(""); setRemember(false);
   }, "Sent. Claude revises the edit on your PC, then it renders a new preview.");
+  const applyContext = () => bundle && budget !== null && act(async () => {
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      revise: { note: CONTEXT_NOTE, hook: null, remember: false, max_usd: budget },
+    });
+  }, "Sent. Claude updates the edit with your facts, then your PC renders a new preview.");
+  const notesSaved = (notes: string) => setProject(p => (p ? { ...p, notes } : p));
   const captionUsd = project ? POST_CAPTION_USD[project.model as keyof typeof POST_CAPTION_USD] ?? POST_CAPTION_USD.opus : 0;
   const offerCaption = captionStyle && !!bundle?.vo;
   const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId,
@@ -293,7 +305,8 @@ export default function StudioReview() {
   if (!bundle) return (
     <AppShell activePage="Studio">
       <Waiting project={project} job={liveJob ?? jobs[0] ?? null} pcOnline={pcOnline} paired={devices.length > 0}
-        busy={busy} budget={budget} onCancel={cancel} onReplan={replan} onBack={() => navigate("/studio")} onPair={() => navigate("/studio/pc")} />
+        busy={busy} budget={budget} onCancel={cancel} onReplan={replan} onBack={() => navigate("/studio")} onPair={() => navigate("/studio/pc")}
+        onNotes={notesSaved} />
     </AppShell>
   );
 
@@ -487,6 +500,7 @@ export default function StudioReview() {
           <div style={{ minWidth: 0 }}>
             <div role="tablist" aria-label="Review" style={{ display: "flex", borderBottom: `1px solid ${T.borderSoft}`, marginBottom: 14, overflowX: "auto" }}>
               {([
+                ["about", "About this video", -1],
                 ["shots", `Shots`, b.plan.items.length],
                 ["hook", "Hook", b.hook_options.length],
                 ["vo", "Voiceover", b.vo_draft.length],
@@ -551,6 +565,19 @@ export default function StudioReview() {
 
             {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
               file={voFile} onFile={setVoFile} onPlace={placeVo} onTake={placeTake} busy={busy || !!liveJob} edits={edits} />}
+
+            {tab === "about" && project && (
+              <AboutVideo projectId={projectId} notes={project.notes} engine={b.plan.engine} onSaved={notesSaved}
+                intro={<>Where you went, who you were with, the names of dishes, chefs and places. Claude reads this as facts for every plan and revision.{!project.notes.trim() && <> <strong style={{ color: T.amber, fontWeight: 500 }}>This version was planned without any.</strong></>}</>}
+                footer={() => (
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16, flexWrap: "wrap" }}>
+                    <button className="sr-primary" onClick={applyContext} disabled={busy || !!liveJob || budget === null}>
+                      Update this edit with it{budget !== null ? ` · approve up to ${budget.toFixed(2)}` : ""}
+                    </button>
+                    <span style={{ fontSize: 12.5, color: T.inkDim }}>Claude rewrites the voiceover and notes from your facts; the cut stays. Saved as a new version.</span>
+                  </div>
+                )} />
+            )}
 
             {tab === "ask" && (
               <AskPanel b={b} note={askNote} onNote={t => { setAskNote(t); localStorage.setItem(`studio-ask:${projectId}`, t); }}
@@ -887,7 +914,7 @@ function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, bu
         </Section>
       )}
       <Section title="Tell the AI what to change"
-        hint="Claude sees the same footage and style rules as the first plan, plus this version and your note. It changes only what you ask for.">
+        hint="Claude sees the same footage, style rules and About this video as the first plan, plus this version and your note. It changes only what you ask for. Facts (names, places, who's who) belong in About this video.">
         <label htmlFor="sr-ask" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>Your feedback</label>
         <textarea id="sr-ask" className="sr-vo" rows={4} maxLength={2000} value={note} onChange={e => onNote(e.target.value)}
           placeholder="e.g. The pupusa section drags: cut it to two shots and open it on the cheese pull." />
@@ -957,9 +984,9 @@ function LiveJob({ job, pcOnline, onCancel, busy }: { job: JobRow; pcOnline: boo
   );
 }
 
-function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onReplan, onBack, onPair }: {
+function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onReplan, onBack, onPair, onNotes }: {
   project: ProjectRow; job: JobRow | null; pcOnline: boolean; paired: boolean; busy: boolean; budget: number | null;
-  onCancel: (j: JobRow) => void; onReplan: () => void; onBack: () => void; onPair: () => void;
+  onCancel: (j: JobRow) => void; onReplan: () => void; onBack: () => void; onPair: () => void; onNotes: (notes: string) => void;
 }) {
   const live = job && LIVE.includes(job.status);
   const failed = !live && (project.status === "failed" || job?.status === "failed" || job?.status === "cancelled");
@@ -998,6 +1025,11 @@ function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onRep
             {!paired && <button className="sr-btn" onClick={onPair}>Pair a PC</button>}
             {failed && budget !== null && <button className="sr-btn" onClick={onReplan} disabled={busy}>Plan again · approve up to ${budget.toFixed(2)}</button>}
           </div>
+        </div>
+        <div style={{ marginTop: 24 }}>
+          <AboutVideo projectId={project.id} notes={project.notes} onSaved={onNotes}
+            intro={live ? "Claude has already started from what was here. Changes are used by the next plan or revision."
+              : "Where you went, who you were with, the names of dishes, chefs and places. Save it before Plan again and Claude uses it as facts."} />
         </div>
       </div>
     </div>

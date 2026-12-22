@@ -11,6 +11,8 @@ export interface Style {
   deliverables: StyleDeliverable[]; never_add: string[];
   hook: { max_s: number | null; rule: string };
   structure?: Record<string, string> | null; has_voiceover: boolean;
+  /** The style has post-caption rules, so a final render can also draft the caption (a paid web-search lookup). */
+  post_caption?: boolean;
 }
 
 export type Model = "opus" | "sonnet";

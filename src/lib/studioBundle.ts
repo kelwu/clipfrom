@@ -40,6 +40,9 @@ export interface Plan {
   [k: string]: unknown;
 }
 
+/** What an AI revision was asked and what it changed (plan meta.revision). */
+export interface Revision { note: string; hook: number | null; changes: string[]; style_rule: string; from_version: number | null }
+
 export interface Bundle {
   schema: "kv.bundle/1"; id: string; name: string; engine: "montage" | "talk"; created: string;
   style: {
@@ -53,6 +56,7 @@ export interface Bundle {
   hook_options: HookOption[]; chosen_hook: number;
   vo_draft: VoLine[]; vo?: PlacedVo | null; notes: string[]; fixes: string[]; issues: [string, string][];
   usage?: { model: string; cost_usd: number; seconds: number } | null;
+  revision?: Revision | null;       // this version is an AI revision of an earlier one, from written feedback
   urls?: Record<string, string>;    // signed URLs for proxy and thumbs, added when loaded
 }
 

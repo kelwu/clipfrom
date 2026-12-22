@@ -22,7 +22,7 @@ const sans = '"Geist", system-ui, sans-serif';
 const WPS = 2.7; // voiceover speaking rate used by the planner
 const GAP = 0.15; // space the PC keeps between placed voiceover lines (kv.voalign GAP_MIN)
 
-type Tab = "shots" | "hook" | "vo" | "notes";
+type Tab = "shots" | "hook" | "vo" | "notes" | "ask";
 
 type LoadedBundle = Bundle & { planId: string; version: number };
 
@@ -31,6 +31,58 @@ type CaptionResult = { words?: string; phrases?: string; files?: { words?: strin
 
 /** The PC's file name ("…\Popoca-v3 - Captions (phrases).srt"), or a fallback. */
 const srtName = (path: string | undefined, fallback: string) => path?.split(/[\\/]/).pop() || fallback;
+
+/** A post caption drafted by the PC (kv.postcaption): web-searched handles and address, plus what Kel should confirm. */
+type PostCaption = {
+  instagram?: string; tiktok?: string; handles?: { instagram?: string; tiktok?: string }; address?: string;
+  check?: string[]; sources?: string[]; usage?: { model?: string; web_searches?: number; cost_usd?: number }; error?: string;
+};
+
+/** Cap the PC may spend on one post caption (Sonnet 5.5 cost about $0.19 on Popoca, mostly search results read). */
+const POST_CAPTION_USD = { sonnet: 0.3, opus: 0.6 } as const;
+
+function copyText(text: string, what: string) {
+  navigator.clipboard.writeText(text).then(() => toast.success(`${what} copied`), () => toast.error("Couldn't copy: select the text instead"));
+}
+
+function PostCaptionCard({ pc }: { pc: PostCaption }) {
+  const [which, setWhich] = useState<"instagram" | "tiktok">("instagram");
+  const text = (which === "tiktok" ? pc.tiktok : pc.instagram) ?? "";
+  return (
+    <div style={{ marginTop: 14, paddingTop: 12, borderTop: `1px solid ${T.borderSoft}` }}>
+      <span style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 8 }}>
+        <span style={{ color: T.ink, fontWeight: 600 }}>Post caption</span>
+        <span role="tablist" aria-label="Platform" style={{ display: "inline-flex", gap: 4 }}>
+          {(["instagram", "tiktok"] as const).map(k => (
+            <button key={k} role="tab" aria-selected={which === k} className="sr-tab" onClick={() => setWhich(k)}>
+              {k === "instagram" ? "Instagram" : "TikTok"}
+            </button>
+          ))}
+        </span>
+        <button className="sr-btn" onClick={() => copyText(text, which === "tiktok" ? "TikTok caption" : "Instagram caption")}>Copy</button>
+      </span>
+      <textarea readOnly value={text} rows={Math.min(18, text.split("\n").length + 1)} aria-label={`${which} post caption`}
+        style={{ width: "100%", boxSizing: "border-box", resize: "vertical", padding: "10px 12px", borderRadius: 8, border: `1px solid ${T.borderSoft}`,
+          background: "oklch(100% 0 0 / 0.03)", color: T.ink, fontFamily: sans, fontSize: 13.5, lineHeight: 1.5 }} />
+      {!!pc.check?.length && (
+        <div style={{ marginTop: 8, color: T.amber }}>
+          Check before posting:
+          <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>{pc.check.map((c, i) => <li key={i}>{c}</li>)}</ul>
+        </div>
+      )}
+      {!!pc.sources?.length && (
+        <div style={{ marginTop: 6, fontSize: 12.5 }}>
+          Sources: {pc.sources.map((u, i) => (
+            <span key={i}>{i ? ", " : ""}<a href={u} target="_blank" rel="noopener noreferrer" style={{ color: T.accent }}>{hostOf(u)}</a></span>
+          ))}
+          {pc.usage?.cost_usd != null && <> · {pc.usage.web_searches ?? 0} searches, ${pc.usage.cost_usd.toFixed(2)}</>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const hostOf = (u: string) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };
 
 function downloadText(text: string, name: string) {
   const url = URL.createObjectURL(new Blob([text], { type: "application/x-subrip;charset=utf-8" }));
@@ -53,6 +105,10 @@ export default function StudioReview() {
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [budget, setBudget] = useState<number | null>(null);
+  const [captionStyle, setCaptionStyle] = useState(false);   // the style has post-caption rules
+  const [withCaption, setWithCaption] = useState(false);     // opt in per final: it's a paid lookup
+  const [askNote, setAskNote] = useState(() => localStorage.getItem(`studio-ask:${projectId}`) ?? "");
+  const [remember, setRemember] = useState(false);          // add the note to the style's feedback list
   const [busy, setBusy] = useState(false);
   const [bundle, setBundle] = useState<LoadedBundle | null | undefined>(undefined);
   const [review, setReview] = useState<Review>(emptyReview);
@@ -76,7 +132,9 @@ export default function StudioReview() {
     refresh().then(({ p }) => {
       if (!p) return;
       loadStyles().then(st => {
-        const dl = st.find(s => s.id === p.style)?.deliverables.find(d => d.id === p.deliverable);
+        const style = st.find(s => s.id === p.style);
+        setCaptionStyle(!!style?.post_caption);
+        const dl = style?.deliverables.find(d => d.id === p.deliverable);
         setBudget(budgetFor(dl?.cost[p.model]?.usd));
       }).catch(() => setBudget(budgetFor(null)));
     }).catch(() => setProject(null));
@@ -92,7 +150,10 @@ export default function StudioReview() {
       if (!done || LIVE.includes(done.status)) return;
       if (done.status === "done") {
         const pid = done.result?.plan_id as string | undefined;
-        toast.success(`${JOB_LABEL[done.kind]} finished`);
+        const rev = done.result?.revision as RevisionResult | undefined;
+        toast.success(rev ? `AI revision finished: ${rev.changes.length} change${rev.changes.length !== 1 ? "s" : ""}` : `${JOB_LABEL[done.kind]} finished`);
+        if (rev?.remembered?.line) toast.message(`Saved to the ${rev.remembered.style} style`, { description: rev.remembered.line });
+        else if (rev?.remembered?.error) toast.error(rev.remembered.error);
         if (pid && done.kind !== "final") setParams({ v: pid }, { replace: true });
       } else if (done.status === "failed") toast.error(`${JOB_LABEL[done.kind]} failed`, { description: done.error ?? undefined });
     }, 4000);
@@ -132,8 +193,23 @@ export default function StudioReview() {
       voiceover: { take },
     });
   }, "Take uploaded. Your PC cuts it into lines and renders a preview with your voice.");
-  const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId),
-    "Approved. Your PC renders the full-quality video.");
+  // Written feedback: your hand edits (if any) go first, then Claude revises that plan against the same footage and
+  // style rules, and the PC renders it as a new version. Paid, so it carries the same budget as planning.
+  const hookChange = bundle && review.hook !== null && review.hook !== bundle.chosen_hook ? review.hook : null;
+  const askAi = () => bundle && budget !== null && (askNote.trim() || hookChange !== null) && act(async () => {
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      revise: { note: askNote.trim(), hook: hookChange, remember: remember && !!askNote.trim(), max_usd: budget },
+    });
+    localStorage.removeItem(`studio-ask:${projectId}`);
+    setAskNote(""); setRemember(false);
+  }, "Sent. Claude revises the edit on your PC, then it renders a new preview.");
+  const captionUsd = project ? POST_CAPTION_USD[project.model as keyof typeof POST_CAPTION_USD] ?? POST_CAPTION_USD.opus : 0;
+  const offerCaption = captionStyle && !!bundle?.vo;
+  const approve = () => bundle && act(() => queueJob(projectId, "final", bundle.planId,
+    offerCaption && withCaption ? { post_caption: { max_usd: captionUsd } } : {}),
+    offerCaption && withCaption ? "Approved. Your PC renders the full-quality video, then drafts the post caption."
+      : "Approved. Your PC renders the full-quality video.");
   const replan = () => budget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: budget }), "Plan queued for your PC.");
   const cancel = (j: JobRow) => act(() => cancelJob(j.id), "Cancelled");
   const pcOnline = devices.some(online);
@@ -236,6 +312,8 @@ export default function StudioReview() {
         .sr-primary { padding: 8px 16px; background: ${T.accent}; border: none; border-radius: 9px; font-size: 14px; font-weight: 600; color: ${T.bgDeep}; cursor: pointer; font-family: ${sans}; box-shadow: 0 2px 12px oklch(72% 0.17 280 / 0.3); }
         .sr-primary:hover:not(:disabled) { filter: brightness(1.08); }
         .sr-primary:disabled { opacity: 0.6; cursor: progress; }
+        .sr-check { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: ${T.inkMuted}; cursor: pointer; font-family: ${sans}; }
+        .sr-check input { accent-color: ${T.accent}; width: 15px; height: 15px; margin: 0; }
         .sr-primary:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
         .sr-btn:focus-visible, .sr-step:focus-visible, .sr-tab:focus-visible, .sr-row-main:focus-visible, .sr-hook:focus-visible, .sr-time:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
         .sr-step { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; background: oklch(100% 0 0 / 0.04); border: 1px solid ${T.borderSoft}; border-radius: 6px; color: ${T.inkMuted}; font-family: ${mono}; font-size: 14px; cursor: pointer; }
@@ -309,10 +387,18 @@ export default function StudioReview() {
               Send {edits} change{edits !== 1 ? "s" : ""} to PC
             </button>
           ) : (
-            <button className="sr-primary" onClick={approve} disabled={busy}
-              title="Your PC renders this version at full quality into the footage folder">
-              Approve &amp; render final
-            </button>
+            <>
+              {offerCaption && (
+                <label className="sr-check" title="One Claude call with web search finds the restaurant's handles and current address, then writes the caption in this style's format">
+                  <input type="checkbox" checked={withCaption} onChange={e => setWithCaption(e.target.checked)} />
+                  Also draft the post caption · up to ${captionUsd.toFixed(2)}
+                </label>
+              )}
+              <button className="sr-primary" onClick={approve} disabled={busy}
+                title="Your PC renders this version at full quality into the footage folder">
+                Approve &amp; render final
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -341,6 +427,10 @@ export default function StudioReview() {
                   </button>
                 </span>
               );
+            })()}
+            {(() => {
+              const pc = lastFinal.result?.post_caption as PostCaption | undefined;
+              return pc?.instagram ? <PostCaptionCard pc={pc} /> : null;
             })()}
           </div>
         )}
@@ -401,9 +491,10 @@ export default function StudioReview() {
                 ["hook", "Hook", b.hook_options.length],
                 ["vo", "Voiceover", b.vo_draft.length],
                 ["notes", "AI notes", b.notes.length + b.fixes.length],
+                ["ask", "Ask the AI", -1],
               ] as [Tab, string, number][]).filter(([t, , n]) => t !== "vo" || n > 0).map(([t, label, n]) => (
                 <button key={t} role="tab" className="sr-tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-                  {label} <span style={{ fontFamily: mono, fontSize: 12, color: T.inkDim, marginLeft: 3 }}>{n}</span>
+                  {label} {n >= 0 && <span style={{ fontFamily: mono, fontSize: 12, color: T.inkDim, marginLeft: 3 }}>{n}</span>}
                 </button>
               ))}
             </div>
@@ -449,8 +540,9 @@ export default function StudioReview() {
                 </div>
                 {review.hook !== null && review.hook !== b.chosen_hook && (
                   <p style={{ margin: 0, fontSize: 13, lineHeight: 1.45, color: T.amber }}>
-                    Saved with your review. Re-planning the opening around option {review.hook + 1} comes with the PC link;
-                    until then the preview keeps option {b.chosen_hook + 1}.
+                    Saved with your review. To rebuild the opening around option {review.hook + 1}, send it from{" "}
+                    <button className="sr-time" style={{ fontFamily: sans, fontSize: 13 }} onClick={() => setTab("ask")}>Ask the AI</button>
+                    ; until then the preview keeps option {b.chosen_hook + 1}.
                   </p>
                 )}
                 <div><button className="sr-btn" onClick={() => seek(0)}>Play the opening</button></div>
@@ -459,6 +551,12 @@ export default function StudioReview() {
 
             {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
               file={voFile} onFile={setVoFile} onPlace={placeVo} onTake={placeTake} busy={busy || !!liveJob} edits={edits} />}
+
+            {tab === "ask" && (
+              <AskPanel b={b} note={askNote} onNote={t => { setAskNote(t); localStorage.setItem(`studio-ask:${projectId}`, t); }}
+                remember={remember} onRemember={setRemember} hookChange={hookChange} edits={edits}
+                budget={budget} model={project?.model ?? ""} busy={busy || !!liveJob} onSend={askAi} />
+            )}
 
             {tab === "notes" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
@@ -763,6 +861,58 @@ function Readout({ label, children }: { label: string; children: React.ReactNode
       <dt style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkDim, paddingTop: 2 }}>{label}</dt>
       <dd style={{ margin: 0, fontFamily: mono, fontSize: 13, color: T.ink }}>{children}</dd>
     </>
+  );
+}
+
+interface RevisionResult {
+  changes: string[]; style_rule: string;
+  remembered?: { line?: string; style?: string; new?: boolean; error?: string };
+}
+
+// Written feedback for Claude. Shows what the AI changed if this version is itself a revision.
+function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, budget, model, busy, onSend }: {
+  b: Bundle; note: string; onNote: (t: string) => void; remember: boolean; onRemember: (v: boolean) => void;
+  hookChange: number | null; edits: number; budget: number | null; model: string; busy: boolean; onSend: () => void;
+}) {
+  const r = b.revision;
+  const ready = !!note.trim() || hookChange !== null;
+  const styleName = b.style?.name ?? "this";
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+      {r && (
+        <Section title={`What the AI changed${r.from_version ? ` from v${r.from_version}` : ""}`}>
+          {r.note && <p style={{ margin: "0 0 10px", fontSize: 14, lineHeight: 1.5, color: T.ink }}>You asked: “{r.note}”</p>}
+          {r.hook !== null && <p style={{ margin: "0 0 10px", fontSize: 14, color: T.inkMuted }}>Opening rebuilt on hook option {r.hook + 1}.</p>}
+          <List items={r.changes} />
+        </Section>
+      )}
+      <Section title="Tell the AI what to change"
+        hint="Claude sees the same footage and style rules as the first plan, plus this version and your note. It changes only what you ask for.">
+        <label htmlFor="sr-ask" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>Your feedback</label>
+        <textarea id="sr-ask" className="sr-vo" rows={4} maxLength={2000} value={note} onChange={e => onNote(e.target.value)}
+          placeholder="e.g. The pupusa section drags: cut it to two shots and open it on the cheese pull." />
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10, fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
+          {edits > 0 && <span>Your {edits} hand edit{edits !== 1 ? "s go" : " goes"} in first; the AI works from the result.</span>}
+          {hookChange !== null && <span>Also rebuilds the opening on hook option {hookChange + 1}, your pick in Hook.</span>}
+          {b.vo && <span>Your recorded voiceover keeps its words and is placed again on the new cut.</span>}
+        </div>
+        <label className="sr-check" style={{ marginTop: 12 }}>
+          <input type="checkbox" checked={remember} disabled={!note.trim()} onChange={e => onRemember(e.target.checked)} />
+          Remember this for the {styleName} style
+        </label>
+        <p style={{ margin: "4px 0 0 22px", fontSize: 12.5, lineHeight: 1.45, color: T.inkDim }}>
+          The AI rewrites your note as a general rule and adds it, dated, to the style's feedback list. Every future plan reads it.
+        </p>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 14, flexWrap: "wrap" }}>
+          <button className="sr-primary" onClick={onSend} disabled={busy || !ready || budget === null}>
+            Revise{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
+          </button>
+          <span style={{ fontSize: 12.5, color: T.inkDim }}>
+            About what a plan costs{model ? ` (Claude ${model})` : ""}. Saved as a new version; this one stays in the list.
+          </span>
+        </div>
+      </Section>
+    </div>
   );
 }
 

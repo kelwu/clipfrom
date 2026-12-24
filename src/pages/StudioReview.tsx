@@ -6,6 +6,7 @@ import VoRecorder from "@/components/studio/VoRecorder";
 import { T } from "@/lib/tokens";
 import AboutVideo from "@/components/studio/AboutVideo";
 import { useCredits } from "@/lib/useCredits";
+import { CONTEXT_MAX } from "@/lib/studioProject";
 import {
   type Bundle, type Review, type PlanItem, type ItemEdit,
   loadReview, saveReview, emptyReview, asset, isMontage, hasLength,
@@ -14,7 +15,7 @@ import {
 } from "@/lib/studioBundle";
 import {
   type ProjectRow, type PlanSummary, type JobRow, type DeviceRow,
-  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob, uploadTake,
+  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob, uploadTake, saveNotes,
   budgetFor, online, LIVE, STATUS_LABEL, JOB_LABEL,
 } from "@/lib/studioApi";
 
@@ -28,6 +29,10 @@ type Tab = "about" | "shots" | "hook" | "vo" | "notes" | "ask";
 // Sent as an AI revision when the creator saves new facts about the video ("About this video").
 const CONTEXT_NOTE = "I added or corrected the facts about this video (NOTES FROM THE CREATOR). Update the voiceover draft, "
   + "section names and shot notes wherever those facts change them, and use the right names. Keep the cut otherwise the same.";
+
+// Sent when the creator answers the questions under the voiceover lines; the answers are saved in the facts first.
+const ANSWERS_NOTE = CONTEXT_NOTE + " The newest facts answer the questions in the lines' \"verify\" fields: rewrite only the lines "
+  + "they affect (plus any line that would otherwise repeat another line's phrase), and set verify to \"\" and choices to [] on every line whose question is now answered.";
 
 type LoadedBundle = Bundle & { planId: string; version: number };
 
@@ -159,7 +164,8 @@ export default function StudioReview() {
         toast.success(rev ? `AI revision finished: ${rev.changes.length} change${rev.changes.length !== 1 ? "s" : ""}` : `${JOB_LABEL[done.kind]} finished`);
         if (rev?.remembered?.line) toast.message(`Saved to the ${rev.remembered.style} style`, { description: rev.remembered.line });
         else if (rev?.remembered?.error) toast.error(rev.remembered.error);
-        if (pid && done.kind !== "final") setParams({ v: pid }, { replace: true });
+        // a new version is the newest one, which is what a plain address shows; pinning it would go stale
+        if (pid && done.kind !== "final") setParams({}, { replace: true });
       } else if (done.status === "failed") toast.error(`${JOB_LABEL[done.kind]} failed`, { description: done.error ?? undefined });
     }, 4000);
     return () => clearInterval(t);
@@ -215,6 +221,20 @@ export default function StudioReview() {
       revise: { note: CONTEXT_NOTE, hook: null, remember: false, max_usd: budget },
     });
   }, "Sent. Claude updates the edit with your facts, then your PC renders a new preview.");
+  // Answers to the voiceover questions join "About this video", so later plans and the post caption use them too.
+  const sendAnswers = (answers: { q: string; a: string }[]) => bundle && budget !== null && act(async () => {
+    const saved = (await getProject(projectId))?.notes ?? "";
+    const add = answers.map(({ q, a }) => `- ${q} → ${a}`).filter(l => !saved.includes(l)); // a retry doesn't add them twice
+    const notes = [saved.trim(), ...add].filter(Boolean).join("\n");
+    if (notes.length > CONTEXT_MAX) throw new Error("About this video is full. Shorten it, then send your answers again.");
+    await saveNotes(projectId, notes);
+    notesSaved(notes);
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      revise: { note: ANSWERS_NOTE, hook: null, remember: false, max_usd: budget },
+    });
+    localStorage.removeItem(answersKey(bundle.id));
+  }, "Sent. Claude updates the script with your answers, then your PC renders a new preview.");
   const notesSaved = (notes: string) => setProject(p => (p ? { ...p, notes } : p));
   const captionUsd = project ? POST_CAPTION_USD[project.model as keyof typeof POST_CAPTION_USD] ?? POST_CAPTION_USD.opus : 0;
   const offerCaption = captionStyle && !!bundle?.vo;
@@ -375,11 +395,17 @@ export default function StudioReview() {
             <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 3, flexWrap: "wrap" }}>
               {b.style && <span style={{ fontSize: 13, color: T.inkMuted }}>{b.style.name} · {b.plan.deliverable}</span>}
               {plans.length > 1 ? (
-                <select aria-label="Plan version" value={bundle.planId} onChange={e => setParams({ v: e.target.value })}
+                <select aria-label="Plan version" value={bundle.planId} onChange={e => setParams(e.target.value === plans[0].id ? {} : { v: e.target.value })}
                   style={{ background: T.bgDeep, color: T.ink, border: `1px solid ${T.borderSoft}`, borderRadius: 6, padding: "2px 6px", fontFamily: mono, fontSize: 12 }}>
                   {plans.map(p => <option key={p.id} value={p.id}>v{p.version} · {p.source === "ai" ? "AI draft" : "reviewed"}</option>)}
                 </select>
               ) : <Badge tone="amber">AI draft</Badge>}
+              {plans[0] && plans[0].version > bundle.version && (
+                <button className="sr-btn" onClick={() => setParams({})} title="You're on an older version. Changes you send build on the version shown here."
+                  style={{ padding: "2px 8px", fontSize: 12.5, color: T.amber }}>
+                  Older version · go to v{plans[0].version}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -563,7 +589,7 @@ export default function StudioReview() {
               </div>
             )}
 
-            {tab === "vo" && <VoPanel b={b} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
+            {tab === "vo" && <VoPanel key={b.id} b={b} budget={budget} onAnswers={sendAnswers} review={review} hookMax={hookMax} onSeek={t => seek(t)} onText={(i, t) => update(r => ({ ...r, vo: { ...r.vo, [i]: t } }))}
               file={voFile} onFile={setVoFile} onPlace={placeVo} onTake={placeTake} busy={busy || !!liveJob} edits={edits} />}
 
             {tab === "about" && project && (
@@ -755,12 +781,25 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
   );
 }
 
-function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, onTake, busy, edits }: {
+const answersKey = (id: string) => `studio-answers:${id}`;
+function loadAnswers(id: string): Record<number, string> {
+  try { return JSON.parse(localStorage.getItem(answersKey(id)) ?? "{}"); } catch { return {}; }
+}
+
+function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, onTake, busy, edits, budget, onAnswers }: {
+  budget: number | null; onAnswers: (answers: { q: string; a: string }[]) => void;
   b: Bundle; review: Review; hookMax: number; onSeek: (t: number) => void; onText: (i: number, t: string) => void;
   file: string; onFile: (f: string) => void; onPlace: () => void; onTake: (blob: Blob) => void; busy: boolean; edits: number;
 }) {
   const [mode, setMode] = useState<"record" | "file">(() => (localStorage.getItem("studio-vo-mode") as "record" | "file") ?? "record");
   const pick = (m: "record" | "file") => { setMode(m); localStorage.setItem("studio-vo-mode", m); };
+  const [answers, setAnswers] = useState(() => loadAnswers(b.id));
+  const answer = (i: number, a: string) => {
+    const next = { ...answers, [i]: a };
+    setAnswers(next); localStorage.setItem(answersKey(b.id), JSON.stringify(next));
+  };
+  const answered = b.vo_draft.flatMap((l, i) => (l.verify && answers[i]?.trim() ? [{ q: l.verify, a: answers[i].trim() }] : []));
+  const hasQuestions = !b.vo && b.vo_draft.some(l => l.verify);
   const lines = b.vo_draft.map((l, i) => ({ ...l, text: review.vo[i] ?? l.text }));
   const words = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
   const placed = b.vo;
@@ -821,7 +860,8 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, on
       <p style={{ margin: 0, fontSize: 14, lineHeight: 1.5, color: T.inkMuted }}>
         {placed
           ? "Where each line landed. Change a line's words only if you'll record it again."
-          : "Draft lines for you to record. Facts the AI couldn't confirm from the footage are flagged; taste calls are left to you."}
+          : hasQuestions ? "Draft lines for you to record. Answer what you can and the AI fixes the script; leave the rest blank."
+          : "Draft lines for you to record. Taste calls are left to you."}
       </p>
       {lines.map((l, i) => {
         const t = take(b.vo_draft[i].text);
@@ -848,16 +888,35 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, on
             </div>
             <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(at)}`} />
             {l.verify && !placed && (
-              <p style={{
-                margin: 0, padding: "8px 11px", borderRadius: 8, fontSize: 13, lineHeight: 1.45,
+              <div style={{
+                display: "flex", flexDirection: "column", gap: 8, padding: "10px 11px", borderRadius: 8, fontSize: 13, lineHeight: 1.45,
                 background: "oklch(75% 0.17 75 / 0.08)", border: "1px solid oklch(75% 0.17 75 / 0.22)", color: T.ink,
               }}>
-                <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 700, color: T.amber, marginRight: 8 }}>CHECK</span>{l.verify}
-              </p>
+                <label htmlFor={`vo-answer-${i}`}>{l.verify}</label>
+                {!!l.choices?.length && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {l.choices.map(c => (
+                      <button key={c} className="sr-btn" aria-pressed={answers[i] === c} onClick={() => answer(i, answers[i] === c ? "" : c)}
+                        style={answers[i] === c ? { background: T.accentSubtle, borderColor: T.accentBorder, color: T.accent } : undefined}>{c}</button>
+                    ))}
+                  </div>
+                )}
+                <input id={`vo-answer-${i}`} value={answers[i] ?? ""} onChange={e => answer(i, e.target.value)} maxLength={300}
+                  placeholder="Your answer (optional)"
+                  style={{ width: "100%", boxSizing: "border-box", padding: "7px 10px", borderRadius: 8, border: "1px solid oklch(100% 0 0 / 0.1)", background: T.bgDeep, color: T.ink, fontFamily: sans, fontSize: 13.5 }} />
+              </div>
             )}
           </div>
         );
       })}
+      {hasQuestions && answered.length > 0 && (
+        <div style={{ position: "sticky", bottom: -48, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", padding: "12px 0", background: T.bgDeep }}>
+          <button className="sr-primary" onClick={() => onAnswers(answered)} disabled={busy || budget === null}>
+            Update the script{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
+          </button>
+          <span style={{ fontSize: 12.5, color: T.inkDim }}>{answered.length} answer{answered.length !== 1 ? "s" : ""}. The cut stays the same.</span>
+        </div>
+      )}
     </div>
   );
 }

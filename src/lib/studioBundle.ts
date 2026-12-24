@@ -3,7 +3,8 @@
 // (see studioApi.loadPlanBundle). Review edits are kept per plan version in localStorage until sent.
 
 export interface HookOption { summary: string; source_moments: string; why: string }
-export interface VoLine { section: string; at: number; text: string; verify: string }
+/** verify: a question for the creator about a fact the line needs ("" = none); choices: likely answers. */
+export interface VoLine { section: string; at: number; text: string; verify: string; choices?: string[] }
 /** A recorded take, cut into lines and placed on the edit by the PC (kv.voalign). */
 export interface PlacedVo {
   file: string;                                            // take file name (the path stays on the PC)

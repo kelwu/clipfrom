@@ -22,7 +22,9 @@ export interface PlanSummary {
 export interface JobRow {
   id: string; project_id: string; plan_id: string | null; kind: JobKind; status: JobStatus;
   progress: string | null; error: string | null; result: Record<string, unknown> | null;
-  created_at: string; updated_at: string;
+  created_at: string; updated_at: string; claimed_at: string | null;
+  /** Which optional parts this job asked for (null = not asked), so its steps can be shown up front. */
+  wants_revise: number | null; wants_vo: unknown; wants_post: number | null;
 }
 export interface DeviceRow { id: string; name: string; created_at: string; last_seen_at: string | null; revoked_at: string | null }
 
@@ -56,10 +58,11 @@ export async function listPlans(projectIds?: string[]): Promise<PlanSummary[]> {
 }
 
 export async function listJobs(projectId?: string): Promise<JobRow[]> {
-  let q = supabase.from("studio_jobs").select("id, project_id, plan_id, kind, status, progress, error, result, created_at, updated_at")
+  let q = supabase.from("studio_jobs").select("id, project_id, plan_id, kind, status, progress, error, result, created_at, updated_at, claimed_at, "
+    + "wants_revise:payload->revise->max_usd, wants_vo:payload->voiceover, wants_post:payload->post_caption->max_usd")
     .order("created_at", { ascending: false }).limit(200);
   if (projectId) q = q.eq("project_id", projectId);
-  return must(await q) as JobRow[];
+  return must(await q) as unknown as JobRow[];
 }
 
 export interface NewProject {
@@ -185,5 +188,5 @@ export const STATUS_LABEL: Record<ProjectStatus, string> = {
 };
 export const JOB_LABEL: Record<JobKind, string> = { plan: "Plan", review: "Apply review", final: "Final render" };
 
-/** Budget to approve for a plan job: the highest earlier cost plus a 25% margin, or $1 with no history. */
+/** Budget to approve for a paid job: the highest earlier cost plus a 25% margin, or $1 with no history. */
 export const budgetFor = (usd: number | null | undefined) => (usd ? Math.ceil(usd * 1.25 * 100) / 100 : 1);

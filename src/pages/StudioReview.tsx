@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import AppShell from "@/components/layout/AppShell";
 import VoRecorder from "@/components/studio/VoRecorder";
 import { T } from "@/lib/tokens";
+import JobProgressPanel from "@/components/studio/JobProgressPanel";
+import { jobProgress, renderedSeconds } from "@/lib/studioProgress";
 import AboutVideo from "@/components/studio/AboutVideo";
 import { useCredits } from "@/lib/useCredits";
 import { CONTEXT_MAX } from "@/lib/studioProject";
@@ -114,7 +116,9 @@ export default function StudioReview() {
   const [plans, setPlans] = useState<PlanSummary[]>([]);
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [devices, setDevices] = useState<DeviceRow[]>([]);
-  const [budget, setBudget] = useState<number | null>(null);
+  const [budget, setBudget] = useState<number | null>(null);           // for an AI revision of this edit
+  const [planBudget, setPlanBudget] = useState<number | null>(null);   // for planning from scratch
+  const [claudeSeconds, setClaudeSeconds] = useState<{ plan: number | null; revise: number | null }>({ plan: null, revise: null });   // longest earlier runs in this style
   const [captionStyle, setCaptionStyle] = useState(false);   // the style has post-caption rules
   const [withCaption, setWithCaption] = useState(false);     // opt in per final: it's a paid lookup
   const [askNote, setAskNote] = useState(() => localStorage.getItem(`studio-ask:${projectId}`) ?? "");
@@ -124,6 +128,7 @@ export default function StudioReview() {
   const [review, setReview] = useState<Review>(emptyReview);
   const [tab, setTab] = useState<Tab>("shots");
   const [now, setNow] = useState(0);
+  const [sel, setSel] = useState(0);                         // the shot whose controls are open
   const [playing, setPlaying] = useState(false);
   const [skipCuts, setSkipCuts] = useState(true);
   const [voFile, setVoFile] = useState(() => localStorage.getItem(`studio-vo-file:${projectId}`) ?? "Claude-Edit\\Voiceover.mp4");
@@ -145,8 +150,11 @@ export default function StudioReview() {
         const style = st.find(s => s.id === p.style);
         setCaptionStyle(!!style?.post_caption);
         const dl = style?.deliverables.find(d => d.id === p.deliverable);
-        setBudget(budgetFor(dl?.cost[p.model]?.usd));
-      }).catch(() => setBudget(budgetFor(null)));
+        const plan = dl?.cost[p.model] ?? null, revise = plan?.revise ?? plan;
+        setBudget(budgetFor(revise?.usd));
+        setPlanBudget(budgetFor(plan?.usd));
+        setClaudeSeconds({ plan: plan?.seconds ?? null, revise: revise?.seconds ?? null });
+      }).catch(() => { setBudget(budgetFor(null)); setPlanBudget(budgetFor(null)); });
     }).catch(() => setProject(null));
   }, [isAdmin, refresh]);
 
@@ -173,12 +181,15 @@ export default function StudioReview() {
 
   // the plan version on screen: ?v=<plan id>, else the newest one
   const planKey = wantPlan ?? plans[0]?.id;
+  // Not `project` itself: polling replaces that object every few seconds, and reloading the bundle then
+  // signs a new video address each time, which made the player blank and restart while the PC worked.
+  const projectLoaded = project !== undefined;
   useEffect(() => {
-    if (!isAdmin || project === undefined) return;
+    if (!isAdmin || !projectLoaded) return;
     if (!planKey) { setBundle(null); return; }
-    loadPlanBundle(projectId, planKey).then(b => { setBundle(b); if (b) setReview(loadReview(b.id)); })
+    loadPlanBundle(projectId, planKey).then(b => { setBundle(b); if (b) { setReview(loadReview(b.id)); setSel(0); setNow(0); } })
       .catch(() => setBundle(null));
-  }, [isAdmin, project, projectId, planKey]);
+  }, [isAdmin, projectLoaded, projectId, planKey]);
 
   const act = async (fn: () => Promise<void>, ok: string) => {
     setBusy(true);
@@ -205,7 +216,7 @@ export default function StudioReview() {
     });
   }, "Take uploaded. Your PC cuts it into lines and renders a preview with your voice.");
   // Written feedback: your hand edits (if any) go first, then Claude revises that plan against the same footage and
-  // style rules, and the PC renders it as a new version. Paid, so it carries the same budget as planning.
+  // style rules, and the PC renders it as a new version. Paid, so it carries its own approved budget.
   const hookChange = bundle && review.hook !== null && review.hook !== bundle.chosen_hook ? review.hook : null;
   const askAi = () => bundle && budget !== null && (askNote.trim() || hookChange !== null) && act(async () => {
     await queueJob(projectId, "review", bundle.planId, {
@@ -215,6 +226,13 @@ export default function StudioReview() {
     localStorage.removeItem(`studio-ask:${projectId}`);
     setAskNote(""); setRemember(false);
   }, "Sent. Claude revises the edit on your PC, then it renders a new preview.");
+  // A new opening has to be re-cut by Claude; a plain "Send changes" job only renders the plan it already has.
+  const rebuildHook = () => bundle && budget !== null && hookChange !== null && act(async () => {
+    await queueJob(projectId, "review", bundle.planId, {
+      review: exportReview(bundle, review),
+      revise: { note: "", hook: hookChange, remember: false, max_usd: budget },
+    });
+  }, `Sent. Claude rebuilds the opening on option ${hookChange + 1}, then your PC renders a new preview.`);
   const applyContext = () => bundle && budget !== null && act(async () => {
     await queueJob(projectId, "review", bundle.planId, {
       ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
@@ -242,10 +260,15 @@ export default function StudioReview() {
     offerCaption && withCaption ? { post_caption: { max_usd: captionUsd } } : {}),
     offerCaption && withCaption ? "Approved. Your PC renders the full-quality video, then drafts the post caption."
       : "Approved. Your PC renders the full-quality video.");
-  const replan = () => budget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: budget }), "Plan queued for your PC.");
+  const replan = () => planBudget !== null && act(() => queueJob(projectId, "plan", null, { max_usd: planBudget }), "Plan queued for your PC.");
   const cancel = (j: JobRow) => act(() => cancelJob(j.id), "Cancelled");
   const pcOnline = devices.some(online);
   const lastFinal = jobs.find(j => j.kind === "final" && j.status === "done" && j.plan_id === bundle?.planId);
+  const finalIssues = (lastFinal?.result?.qa as { issues?: string[] } | undefined)?.issues ?? [];
+  const finalExtras = [
+    (lastFinal?.result?.captions as CaptionResult | undefined)?.words && "caption files",
+    (lastFinal?.result?.post_caption as PostCaption | undefined)?.instagram && "post caption",
+  ].filter(Boolean).join(" and ");
 
   const update = (fn: (r: Review) => Review) => setReview(prev => {
     const next = fn(prev);
@@ -303,6 +326,16 @@ export default function StudioReview() {
     rowRefs.current[active]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [active, playing, tab]);
 
+  // Paused, or picked on the timeline: show that shot's controls. Only where the list scrolls by itself (same
+  // breakpoint as .sr-main): in the stacked layout it would scroll the player off screen.
+  const shownSel = useRef(0);
+  useEffect(() => {
+    if (tab !== "shots" || shownSel.current === sel) return;
+    shownSel.current = sel;
+    if (!window.matchMedia("(min-width: 1100px) and (min-height: 600px)").matches) return;
+    rowRefs.current[sel]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [sel, tab]);
+
   const seek = (t: number, play = true) => {
     const v = video.current; if (!v) return;
     v.currentTime = Math.max(0, t + 0.001);
@@ -325,7 +358,7 @@ export default function StudioReview() {
   if (!bundle) return (
     <AppShell activePage="Studio">
       <Waiting project={project} job={liveJob ?? jobs[0] ?? null} pcOnline={pcOnline} paired={devices.length > 0}
-        busy={busy} budget={budget} onCancel={cancel} onReplan={replan} onBack={() => navigate("/studio")} onPair={() => navigate("/studio/pc")}
+        busy={busy} budget={planBudget} claudeSeconds={claudeSeconds.plan} onCancel={cancel} onReplan={replan} onBack={() => navigate("/studio")} onPair={() => navigate("/studio/pc")}
         onNotes={notesSaved} />
     </AppShell>
   );
@@ -335,6 +368,8 @@ export default function StudioReview() {
   const target = b.style?.deliverable?.target_s;
   const hookMax = b.style?.hook?.max_s ?? 3;
   const hookPick = review.hook ?? b.chosen_hook;
+  const shotAt = (t: number) => b.timeline.findIndex(x => t >= x.start && t < x.end);
+  const rendered = liveJob && liveJob.status !== "queued" ? renderedSeconds(jobProgress(liveJob, !!b.vo), b.timeline, total) : null;
 
   return (
     <AppShell activePage="Studio">
@@ -354,9 +389,11 @@ export default function StudioReview() {
         .sr-step:disabled { opacity: 0.3; cursor: not-allowed; }
         .sr-tab { padding: 10px 2px; margin-right: 22px; background: none; border: none; border-bottom: 2px solid transparent; color: ${T.inkMuted}; font-size: 14px; font-family: ${sans}; cursor: pointer; white-space: nowrap; }
         .sr-tab[aria-selected="true"] { color: ${T.ink}; border-bottom-color: ${T.accent}; font-weight: 500; }
-        .sr-row { display: flex; gap: 12px; padding: 10px; border-radius: 10px; border: 1px solid transparent; transition: background 0.12s, border-color 0.12s; }
+        .sr-row { display: flex; align-items: center; gap: 12px; padding: 7px 10px; border-radius: 10px; border: 1px solid transparent; transition: background 0.12s, border-color 0.12s; }
         .sr-row:hover { background: oklch(100% 0 0 / 0.025); }
         .sr-row.active { border-color: ${T.accentBorder}; background: ${T.accentSubtle}; }
+        .sr-row.open { background: oklch(100% 0 0 / 0.04); }
+        .sr-row:not(.open) .sr-note { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
         .sr-row.dropped .sr-row-main { opacity: 0.45; }
         .sr-row.dropped .sr-note { text-decoration: line-through; }
         .sr-row-main { flex: 1; min-width: 0; display: flex; gap: 12px; text-align: left; background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; border-radius: 6px; }
@@ -365,12 +402,23 @@ export default function StudioReview() {
         .sr-time { background: none; border: none; padding: 0; font-family: ${mono}; font-size: 13px; font-weight: 700; color: ${T.accent}; cursor: pointer; border-radius: 4px; }
         .sr-vo { width: 100%; resize: vertical; min-height: 56px; padding: 9px 11px; border-radius: 9px; border: 1px solid oklch(100% 0 0 / 0.1); background: ${T.bgDeep}; color: ${T.ink}; font-size: 15px; line-height: 1.45; font-family: ${sans}; }
         .sr-vo:focus { outline: none; border-color: oklch(72% 0.17 280 / 0.5); }
-        .sr-grid { display: grid; grid-template-columns: ${vertical ? "320px" : "minmax(360px, 560px)"} minmax(0, 1fr); gap: 28px; align-items: start; }
-        .sr-left { position: sticky; top: 0; }
+        .sr-main { flex: 1; min-height: 0; container-type: size; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 28px; margin: 16px clamp(16px, 2vw, 28px); }
+        .sr-video { display: block; width: min(${vertical ? 44 : 55}cqw, 100cqh * ${b.size[0]} / ${b.size[1]}); aspect-ratio: ${b.size[0]} / ${b.size[1]}; background: #000; border-radius: 12px; }
+        .sr-right { min-width: 0; min-height: 0; max-width: 860px; display: flex; flex-direction: column; }
+        .sr-panel { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: oklch(100% 0 0 / 0.18) transparent; padding: 0 10px 20px 0; }
+        .sr-body { color-scheme: dark; flex: 1; min-height: 0; display: flex; flex-direction: column; font-family: ${sans}; }
+        .sr-band { flex-shrink: 0; padding: 12px clamp(16px, 2vw, 28px); border-bottom: 1px solid ${T.borderSoft}; }
+        .sr-dock { flex-shrink: 0; padding: 10px clamp(16px, 2vw, 28px) 12px; border-top: 1px solid ${T.borderSoft}; background: oklch(11% 0.018 255); }
+        .sr-final summary { cursor: pointer; font-size: 13.5px; color: ${T.inkMuted}; }
+        .sr-final summary:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; border-radius: 4px; }
         @media (pointer: coarse) { .sr-step { width: 36px; height: 36px; } }
-        @media (max-width: 1099px) {
-          .sr-grid { grid-template-columns: minmax(0, 1fr); }
-          .sr-left { position: static; max-width: ${vertical ? "340px" : "640px"}; margin: 0 auto; width: 100%; }
+        @media (max-width: 1099px), (max-height: 599px) {
+          .sr-body { overflow-y: auto; display: block; }
+          .sr-main { container-type: normal; grid-template-columns: minmax(0, 1fr); }
+          .sr-video { width: 100%; max-width: ${vertical ? "340px" : "640px"}; margin: 0 auto; }
+          .sr-right { max-width: none; }
+          .sr-panel { overflow: visible; padding-right: 0; }
+          .sr-dock { position: sticky; bottom: 0; z-index: 2; }
         }
         @media (max-width: 560px) {
           .sr-row { flex-wrap: wrap; }
@@ -418,8 +466,11 @@ export default function StudioReview() {
               </button>
             </>
           )}
-          {liveJob ? (
-            <LiveJob job={liveJob} pcOnline={pcOnline} onCancel={() => cancel(liveJob)} busy={busy} />
+          {liveJob ? null : hookChange !== null ? (
+            <button className="sr-primary" onClick={rebuildHook} disabled={busy || budget === null}
+              title="Claude re-cuts the opening on the hook you picked, together with your other changes, and your PC renders a new version">
+              Rebuild opening with option {hookChange + 1}{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
+            </button>
           ) : edits > 0 ? (
             <button className="sr-primary" onClick={sendReview} disabled={busy}
               title="Your PC applies these changes as a new version and renders a fresh preview">
@@ -442,16 +493,23 @@ export default function StudioReview() {
         </div>
       </div>
 
-      {/* Body */}
-      <div style={{ flex: 1, overflowY: "auto", padding: "22px clamp(16px, 3vw, 32px) 48px", fontFamily: sans }}>
+      {/* Body: what the PC is doing, then player beside the tabs, then the timeline across the full width */}
+      <div className="sr-body">
+        {liveJob && (
+          <div className="sr-band">
+            <JobProgressPanel job={liveJob} voiced={!!b.vo} pcOnline={pcOnline} claudeSeconds={liveJob.kind === "plan" ? claudeSeconds.plan : claudeSeconds.revise} busy={busy} onCancel={() => cancel(liveJob)} />
+          </div>
+        )}
         {lastFinal && (
-          <div role="status" style={{ marginBottom: 18, padding: "12px 14px", borderRadius: 10, background: T.surface, border: `1px solid ${T.borderSoft}`, fontSize: 13.5, lineHeight: 1.55, color: T.inkMuted }}>
-            <span style={{ color: T.green, fontWeight: 600 }}>Final rendered.</span>{" "}
-            <span style={{ fontFamily: mono, fontSize: 12.5, color: T.ink }}>{String(lastFinal.result?.output ?? "")}</span>
-            {(() => {
-              const issues = ((lastFinal.result?.qa as { issues?: string[] } | undefined)?.issues) ?? [];
-              return issues.length ? <span style={{ display: "block", color: T.amber }}>Check: {issues.join("; ")}</span> : <span style={{ display: "block" }}>Quality check passed.</span>;
-            })()}
+          <details className="sr-band sr-final">
+            <summary>
+              <span style={{ color: T.green, fontWeight: 600 }}>Final rendered.</span>{" "}
+              {finalIssues.length ? <span style={{ color: T.amber }}>{finalIssues.length} thing{finalIssues.length !== 1 ? "s" : ""} to check</span> : "Quality check passed"}
+              {finalExtras && ` · ${finalExtras}`}
+            </summary>
+            <div style={{ marginTop: 10, maxHeight: "45vh", overflowY: "auto", fontSize: 13.5, lineHeight: 1.55, color: T.inkMuted }}>
+            <span style={{ fontFamily: mono, fontSize: 12.5, color: T.ink, overflowWrap: "anywhere" }}>{String(lastFinal.result?.output ?? "")}</span>
+            {finalIssues.length > 0 && <span style={{ display: "block", color: T.amber }}>Check: {finalIssues.join("; ")}</span>}
             {(() => {
               const caps = lastFinal.result?.captions as CaptionResult | undefined;
               if (!caps?.words || !caps?.phrases) return null;
@@ -471,60 +529,22 @@ export default function StudioReview() {
               const pc = lastFinal.result?.post_caption as PostCaption | undefined;
               return pc?.instagram ? <PostCaptionCard pc={pc} /> : null;
             })()}
-          </div>
+            </div>
+          </details>
         )}
-        <div className="sr-grid">
-          {/* Left: player, strip, readouts */}
-          <div className="sr-left">
-            <video
-              ref={video}
-              src={asset(b, b.proxy)}
-              controls playsInline preload="metadata"
-              onTimeUpdate={e => setNow(e.currentTarget.currentTime)}
-              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-              style={{
-                width: "100%", aspectRatio: `${b.size[0]} / ${b.size[1]}`, display: "block",
-                background: "#000", borderRadius: 12, border: `1px solid ${T.borderSoft}`,
-              }}
-            />
-            <Strip b={b} review={review} now={now} total={total} hookMax={hookMax} active={active} onSeek={t => seek(t, false)} />
-
-            <dl style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: "7px 14px", margin: "16px 2px 0", fontSize: 13 }}>
-              <Readout label="Length">
-                {fmt(total)}
-                {edits > 0 && Math.abs(editedLength - total) > 0.05 && <span style={{ color: T.amber }}> → {fmt(editedLength)} edited</span>}
-              </Readout>
-              {target && <Readout label="Target">{fmt(target[0], 0)}–{fmt(target[1], 0)}</Readout>}
-              <Readout label="Shots">{b.plan.items.length - Object.values(review.items).filter(e => e.drop).length} of {b.plan.items.length}</Readout>
-              {b.usage && <Readout label="Planned by">{modelName(b.usage.model)} · ${b.usage.cost_usd.toFixed(2)} · {Math.round(b.usage.seconds)}s</Readout>}
-            </dl>
-            {edits > 0 && (
-              <div style={{ margin: "14px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", color: T.ink }}>
-                  <input type="checkbox" checked={skipCuts} onChange={e => setSkipCuts(e.target.checked)} style={{ accentColor: T.accent }} />
-                  Play my cut
-                </label>
-                <p style={{ margin: "6px 0 0" }}>
-                  {skipCuts
-                    ? "Playback jumps over dropped shots and trimmed frames. Longer shots and a new hook show up after you export and re-render."
-                    : "Playing the AI draft as rendered."}
-                </p>
-              </div>
-            )}
-            {b.engine === "montage" && (b.vo ? (
-              <p style={{ margin: "10px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>
-                With your voiceover ({b.vo.file}), nat sound ducked under it. The amber bars show each line.
-              </p>
-            ) : b.vo_draft.length > 0 && (
-              <p style={{ margin: "10px 2px 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>
-                Nat sound only. Voiceover is added after you record it; the amber ticks show where each line goes.
-              </p>
-            ))}
-          </div>
+        <div className="sr-main">
+          <video
+            ref={video} className="sr-video"
+            src={asset(b, b.proxy)}
+            controls playsInline preload="metadata"
+            onTimeUpdate={e => setNow(e.currentTarget.currentTime)}
+            onPlay={() => setPlaying(true)}
+            onPause={e => { setPlaying(false); const i = shotAt(e.currentTarget.currentTime); if (i >= 0) setSel(i); }}
+          />
 
           {/* Right: tabs */}
-          <div style={{ minWidth: 0 }}>
-            <div role="tablist" aria-label="Review" style={{ display: "flex", borderBottom: `1px solid ${T.borderSoft}`, marginBottom: 14, overflowX: "auto" }}>
+          <div className="sr-right">
+            <div role="tablist" aria-label="Review" style={{ display: "flex", borderBottom: `1px solid ${T.borderSoft}`, marginBottom: 10, overflowX: "auto", flexShrink: 0 }}>
               {([
                 ["about", "About this video", -1],
                 ["shots", `Shots`, b.plan.items.length],
@@ -539,13 +559,14 @@ export default function StudioReview() {
               ))}
             </div>
 
+            <div className="sr-panel" key={tab}>
             {tab === "shots" && (
               <ol style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column", gap: 2 }}>
                 {b.plan.items.map((it, i) => (
                   <ShotRow
-                    key={i} i={i} it={it} b={b} e={review.items[i]} active={i === active} vertical={vertical}
+                    key={i} i={i} it={it} b={b} e={review.items[i]} active={i === active} open={i === sel} vertical={vertical}
                     rowRef={el => { rowRefs.current[i] = el; }}
-                    onSeek={() => seek(b.timeline[i].start)}
+                    onSeek={() => { setSel(i); seek(b.timeline[i].start); }}
                     onEdit={fn => setItem(i, fn)}
                   />
                 ))}
@@ -578,12 +599,15 @@ export default function StudioReview() {
                     </button>
                   ))}
                 </div>
-                {review.hook !== null && review.hook !== b.chosen_hook && (
-                  <p style={{ margin: 0, fontSize: 13, lineHeight: 1.45, color: T.amber }}>
-                    Saved with your review. To rebuild the opening around option {review.hook + 1}, send it from{" "}
-                    <button className="sr-time" style={{ fontFamily: sans, fontSize: 13 }} onClick={() => setTab("ask")}>Ask the AI</button>
-                    ; until then the preview keeps option {b.chosen_hook + 1}.
-                  </p>
+                {hookChange !== null && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <button className="sr-primary" onClick={rebuildHook} disabled={busy || !!liveJob || budget === null}>
+                      Rebuild opening with option {hookChange + 1}{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
+                    </button>
+                    <span style={{ fontSize: 12.5, color: T.inkDim }}>
+                      Claude re-cuts the opening{edits > 1 ? " and your other changes go in too" : ""}. Until then the preview keeps option {b.chosen_hook + 1}.
+                    </span>
+                  </div>
                 )}
                 <div><button className="sr-btn" onClick={() => seek(0)}>Play the opening</button></div>
               </div>
@@ -598,7 +622,7 @@ export default function StudioReview() {
                 footer={() => (
                   <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 16, flexWrap: "wrap" }}>
                     <button className="sr-primary" onClick={applyContext} disabled={busy || !!liveJob || budget === null}>
-                      Update this edit with it{budget !== null ? ` · approve up to ${budget.toFixed(2)}` : ""}
+                      Update this edit with it{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
                     </button>
                     <span style={{ fontSize: 12.5, color: T.inkDim }}>Claude rewrites the voiceover and notes from your facts; the cut stays. Saved as a new version.</span>
                   </div>
@@ -626,7 +650,32 @@ export default function StudioReview() {
                 )}
               </div>
             )}
+            </div>
           </div>
+        </div>
+
+        {/* Timeline: the whole edit, and how far the PC has rendered */}
+        <div className="sr-dock">
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 20px", fontSize: 13, color: T.inkMuted }}>
+            <span>
+              <span style={{ fontFamily: mono, color: T.ink }}>{fmt(now)}</span> / {fmt(total)}
+              {edits > 0 && Math.abs(editedLength - total) > 0.05 && <span style={{ color: T.amber }}> → {fmt(editedLength)} edited</span>}
+              {target && <span style={{ color: T.inkDim }}> · target {fmt(target[0], 0)}–{fmt(target[1], 0)}</span>}
+            </span>
+            <span>{b.plan.items.length - Object.values(review.items).filter(e => e.drop).length} of {b.plan.items.length} shots</span>
+            {b.engine === "montage" && (b.vo
+              ? <span title={b.vo.file}><Swatch /> your voiceover</span>
+              : b.vo_draft.length > 0 && <span title="Natural sound only for now. The voiceover is added after you record it."><Swatch /> where voiceover lines go</span>)}
+            {edits > 0 && (
+              <label className="sr-check" style={{ color: T.ink }} title="Jumps over dropped shots and trimmed frames. Longer shots and a new hook show up after your PC renders them.">
+                <input type="checkbox" checked={skipCuts} onChange={e => setSkipCuts(e.target.checked)} />
+                Play my cut
+              </label>
+            )}
+            {b.usage && <span style={{ marginLeft: "auto", color: T.inkDim }}>Planned by {modelName(b.usage.model)} · ${b.usage.cost_usd.toFixed(2)} · {Math.round(b.usage.seconds)}s</span>}
+          </div>
+          <Strip b={b} review={review} now={now} total={total} hookMax={hookMax} active={active} rendered={rendered}
+            onSeek={t => { const i = shotAt(t); if (i >= 0) setSel(i); seek(t, false); }} />
         </div>
       </div>
     </AppShell>
@@ -635,8 +684,8 @@ export default function StudioReview() {
 
 // ---------------------------------------------------------------- pieces
 
-function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
-  i: number; it: PlanItem; b: Bundle; e?: ItemEdit; active: boolean; vertical: boolean;
+function ShotRow({ i, it, b, e, active, open, vertical, rowRef, onSeek, onEdit }: {
+  i: number; it: PlanItem; b: Bundle; e?: ItemEdit; active: boolean; open: boolean; vertical: boolean;
   rowRef: (el: HTMLLIElement | null) => void; onSeek: () => void; onEdit: (fn: (e: ItemEdit) => ItemEdit) => void;
 }) {
   const t = b.timeline[i];
@@ -654,11 +703,11 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
     : `${src} ${it.voice.in.toFixed(2)}–${it.voice.out.toFixed(2)}s · ${it.layout}`;
 
   return (
-    <li ref={rowRef} className={`sr-row${active ? " active" : ""}${dropped ? " dropped" : ""}`}>
-      <button className="sr-row-main" onClick={onSeek} aria-label={`Play shot ${i + 1} from ${fmt(t.start)}`}>
+    <li ref={rowRef} className={`sr-row${active ? " active" : ""}${open ? " open" : ""}${dropped ? " dropped" : ""}`}>
+      <button className="sr-row-main" onClick={onSeek} aria-expanded={open} aria-label={`Play shot ${i + 1} from ${fmt(t.start)}`}>
         <img
           src={asset(b, t.thumb)} alt="" loading="lazy"
-          style={{ width: vertical ? 50 : 96, height: vertical ? 89 : 54, objectFit: "cover", borderRadius: 6, flexShrink: 0, background: T.surface }}
+          style={{ width: vertical ? (open ? 50 : 32) : (open ? 96 : 72), height: vertical ? (open ? 89 : 57) : (open ? 54 : 40), objectFit: "cover", borderRadius: 6, flexShrink: 0, background: T.surface }}
         />
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
@@ -667,21 +716,21 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
             {it.section && <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkMuted }}>{it.section}</span>}
             {dropped && <Badge tone="red">Dropped</Badge>}
           </div>
-          <p className="sr-note" style={{ margin: "0 0 5px", fontSize: 14, lineHeight: 1.4, color: T.ink }}>{it.note || "—"}</p>
+          <p className="sr-note" style={{ margin: open ? "0 0 5px" : 0, fontSize: 14, lineHeight: 1.4, color: T.ink }}>{it.note || "—"}</p>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <Mini>{span}</Mini>
-            {trans && <Mini tone={transChanged ? "amber" : undefined}>{trans === "whip" ? "whip in" : "zoom in"}</Mini>}
+            {open && <Mini>{span}</Mini>}
+            {trans && (open || transChanged) && <Mini tone={transChanged ? "amber" : undefined}>{trans === "whip" ? "whip in" : "zoom in"}</Mini>}
             {!trans && transChanged && <Mini tone="amber">hard cut</Mini>}
-            {isMontage(it) && <Mini>{it.grade}</Mini>}
-            {isMontage(it) && it.pan && <Mini>pan</Mini>}
-            {isMontage(it) && it.spread && <Mini>spread</Mini>}
-            {isMontage(it) && !!it.push && <Mini>{it.push > 0 ? "push in" : "pull out"} {Math.round(Math.abs(it.push) * 100)}%</Mini>}
+            {open && isMontage(it) && <Mini>{it.grade}</Mini>}
+            {open && isMontage(it) && it.pan && <Mini>pan</Mini>}
+            {open && isMontage(it) && it.spread && <Mini>spread</Mini>}
+            {open && isMontage(it) && !!it.push && <Mini>{it.push > 0 ? "push in" : "pull out"} {Math.round(Math.abs(it.push) * 100)}%</Mini>}
             {e?.dIn ? <Mini tone="amber">start {e.dIn > 0 ? "+" : ""}{e.dIn.toFixed(1)}s</Mini> : null}
             {e?.dOut ? <Mini tone="amber">end {e.dOut > 0 ? "+" : ""}{e.dOut.toFixed(1)}s</Mini> : null}
           </div>
         </div>
       </button>
-      <div className="sr-controls" style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+      {(open || dropped) && <div className="sr-controls" style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
         {!dropped && (
           <>
             {!photo && (
@@ -714,7 +763,7 @@ function ShotRow({ i, it, b, e, active, vertical, rowRef, onSeek, onEdit }: {
         <button className="sr-btn" style={{ minWidth: 72 }} onClick={() => onEdit(x => ({ ...x, drop: !x.drop || undefined }))}>
           {dropped ? "Restore" : "Drop"}
         </button>
-      </div>
+      </div>}
     </li>
   );
 }
@@ -733,8 +782,8 @@ function Stepper({ label, onMinus, onPlus, minusOk, plusOk, minusLabel, plusLabe
   );
 }
 
-function Strip({ b, review, now, total, hookMax, active, onSeek }: {
-  b: Bundle; review: Review; now: number; total: number; hookMax: number; active: number; onSeek: (t: number) => void;
+function Strip({ b, review, now, total, hookMax, active, rendered, onSeek }: {
+  b: Bundle; review: Review; now: number; total: number; hookMax: number; active: number; rendered: number | null; onSeek: (t: number) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const pct = (t: number) => `${Math.min(100, (t / (total || 1)) * 100)}%`;
@@ -743,7 +792,7 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
     onSeek(((ev.clientX - r.left) / r.width) * total);
   };
   return (
-    <div style={{ marginTop: 14 }}>
+    <div style={{ marginTop: 8 }}>
       <div style={{ position: "relative", height: 12 }} aria-hidden="true">
         <div style={{ position: "absolute", left: 0, width: pct(hookMax), top: 0, height: 8, borderTop: `1px solid ${T.inkDim}`, borderLeft: `1px solid ${T.inkDim}`, borderRight: `1px solid ${T.inkDim}` }} />
         <span style={{ position: "absolute", left: 4, top: -2, fontFamily: mono, fontSize: 9, fontWeight: 700, color: T.inkDim, background: T.bgDeep, padding: "0 3px" }}>HOOK</span>
@@ -757,7 +806,7 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
         ref={ref} onClick={click}
         role="slider" aria-label="Edit timeline" aria-valuemin={0} aria-valuemax={Math.round(total)} aria-valuenow={Math.round(now)}
         tabIndex={-1}
-        style={{ position: "relative", display: "flex", height: 30, borderRadius: 6, overflow: "hidden", cursor: "pointer", background: T.surface }}
+        style={{ position: "relative", display: "flex", height: 48, borderRadius: 6, overflow: "hidden", cursor: "pointer", background: T.surface }}
       >
         {b.timeline.map((t, i) => {
           const it = b.plan.items[i];
@@ -765,17 +814,23 @@ function Strip({ b, review, now, total, hookMax, active, onSeek }: {
           const photo = hasLength(it);
           return (
             <div key={i} title={`${fmt(t.start)} ${it.note ?? ""}`} style={{
-              width: pct(t.end - t.start), flexShrink: 0, borderRight: `1px solid ${T.bgDeep}`,
-              background: dropped
+              width: pct(t.end - t.start), flexShrink: 0, boxSizing: "border-box", borderRight: `1px solid ${T.bgDeep}`,
+              position: "relative", background: photo ? T.surfaceLifted : T.surfaceRaised,
+            }}>
+              <img src={asset(b, t.thumb)} alt="" draggable={false} style={{ width: "100%", height: "100%", objectFit: "cover", display: "block", opacity: dropped ? 0.2 : i === active ? 1 : 0.6 }} />
+              <span style={{ position: "absolute", inset: 0, boxShadow: i === active ? `inset 0 0 0 2px ${T.accent}` : undefined, background: dropped
                 ? `repeating-linear-gradient(135deg, oklch(65% 0.2 25 / 0.35) 0 4px, transparent 4px 8px)`
-                : i === active ? "oklch(72% 0.17 280 / 0.45)" : photo ? T.surfaceLifted : T.surfaceRaised,
-            }} />
+                : undefined }} />
+            </div>
           );
         })}
+        {rendered !== null && (
+          <>
+            <div style={{ position: "absolute", top: 0, bottom: 0, left: pct(rendered), right: 0, background: "oklch(10% 0.018 255 / 0.78)", transition: "left 0.4s" }} />
+            <div style={{ position: "absolute", left: 0, bottom: 0, height: 4, width: pct(rendered), background: T.accent, transition: "width 0.4s" }} />
+          </>
+        )}
         <div style={{ position: "absolute", top: 0, bottom: 0, left: pct(now), width: 2, background: T.ink, boxShadow: "0 0 6px oklch(96% 0.005 250 / 0.6)" }} />
-      </div>
-      <div style={{ display: "flex", justifyContent: "space-between", marginTop: 5, fontFamily: mono, fontSize: 11, color: T.inkDim }}>
-        <span>{fmt(now)}</span><span>{fmt(total)}</span>
       </div>
     </div>
   );
@@ -941,15 +996,6 @@ function Mini({ children, tone }: { children: React.ReactNode; tone?: "amber" })
   );
 }
 
-function Readout({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <>
-      <dt style={{ fontFamily: mono, fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: T.inkDim, paddingTop: 2 }}>{label}</dt>
-      <dd style={{ margin: 0, fontFamily: mono, fontSize: 13, color: T.ink }}>{children}</dd>
-    </>
-  );
-}
-
 interface RevisionResult {
   changes: string[]; style_rule: string;
   remembered?: { line?: string; style?: string; new?: boolean; error?: string };
@@ -994,7 +1040,7 @@ function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, bu
             Revise{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
           </button>
           <span style={{ fontSize: 12.5, color: T.inkDim }}>
-            About what a plan costs{model ? ` (Claude ${model})` : ""}. Saved as a new version; this one stays in the list.
+            Based on the dearest earlier revision, plus 25%{model ? ` (Claude ${model})` : ""}. Saved as a new version; this one stays in the list.
           </span>
         </div>
       </Section>
@@ -1029,22 +1075,12 @@ function modelName(id: string) {
   return id.replace("claude-", "").replace(/-(\d)-(\d)$/, " $1.$2").replace(/^\w/, c => c.toUpperCase());
 }
 
-function LiveJob({ job, pcOnline, onCancel, busy }: { job: JobRow; pcOnline: boolean; onCancel: () => void; busy: boolean }) {
-  const waiting = job.status === "queued";
-  return (
-    <div role="status" aria-live="polite" style={{ display: "flex", alignItems: "center", gap: 10, fontFamily: sans }}>
-      <span style={{ width: 8, height: 8, borderRadius: 99, background: waiting && !pcOnline ? T.amber : T.accent, flexShrink: 0 }} aria-hidden="true" />
-      <span style={{ fontSize: 13, color: T.inkMuted }}>
-        <span style={{ color: T.ink, fontWeight: 500 }}>{JOB_LABEL[job.kind]}:</span>{" "}
-        {waiting ? (pcOnline ? "your PC picks this up in a moment" : "waiting for your PC to come online") : job.progress ?? "starting"}
-      </span>
-      <button className="sr-btn" onClick={onCancel} disabled={busy}>Cancel</button>
-    </div>
-  );
+function Swatch() {
+  return <span aria-hidden="true" style={{ display: "inline-block", width: 10, height: 6, borderRadius: 2, background: T.amber, marginRight: 4, verticalAlign: "middle" }} />;
 }
 
-function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onReplan, onBack, onPair, onNotes }: {
-  project: ProjectRow; job: JobRow | null; pcOnline: boolean; paired: boolean; busy: boolean; budget: number | null;
+function Waiting({ project, job, pcOnline, paired, busy, budget, claudeSeconds, onCancel, onReplan, onBack, onPair, onNotes }: {
+  project: ProjectRow; job: JobRow | null; pcOnline: boolean; paired: boolean; busy: boolean; budget: number | null; claudeSeconds: number | null;
   onCancel: (j: JobRow) => void; onReplan: () => void; onBack: () => void; onPair: () => void; onNotes: (notes: string) => void;
 }) {
   const live = job && LIVE.includes(job.status);
@@ -1057,21 +1093,18 @@ function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onRep
         .sr-btn:disabled { opacity: 0.4; cursor: not-allowed; }
         .sr-btn:focus-visible { outline: 2px solid ${T.accent}; outline-offset: 2px; }
       `}</style>
-      <div style={{ maxWidth: 600 }}>
+      <div style={{ maxWidth: 720 }}>
         <button className="sr-btn" onClick={onBack} style={{ marginBottom: 18 }}>Back to Studio</button>
         <h1 style={{ fontSize: 20, fontWeight: 500, color: T.ink, margin: "0 0 4px" }}>{project.name}</h1>
         <p style={{ margin: "0 0 20px", fontSize: 13.5, color: T.inkMuted }}>{project.style} · {project.deliverable} · Claude {project.model}</p>
-        <div role="status" aria-live="polite" style={{ padding: "18px 20px", borderRadius: 12, background: T.surface, border: `1px solid ${T.borderSoft}` }}>
-          <p style={{ margin: "0 0 6px", fontFamily: mono, fontSize: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em", color: failed ? T.red : T.amber }}>
-            {failed ? (job?.status === "cancelled" ? "cancelled" : "failed") : STATUS_LABEL[project.status]}
-          </p>
-          {live && job && (
-            <p style={{ margin: "0 0 14px", fontSize: 14.5, lineHeight: 1.55, color: T.ink }}>
-              {job.status === "queued"
-                ? !paired ? "Waiting for a PC. Pair one and start its agent to begin."
-                  : pcOnline ? "Your PC picks this up in a moment."
-                  : "Waiting for your PC. Start the agent on it: venv\\Scripts\\python -m kv.agent"
-                : job.progress ?? "Starting…"}
+        <div style={{ padding: "18px 20px", borderRadius: 12, background: T.surface, border: `1px solid ${T.borderSoft}` }}>
+          {live && job ? (
+            <JobProgressPanel job={job} pcOnline={pcOnline} claudeSeconds={claudeSeconds} bar busy={busy} onCancel={() => onCancel(job)}
+              waitingText={!paired ? "Waiting for a PC. Pair one and start its agent to begin."
+                : pcOnline ? undefined : "Waiting for your PC. Open the ClipFrom Studio shortcut on it to start."} />
+          ) : (
+            <p role="status" style={{ margin: "0 0 6px", fontFamily: mono, fontSize: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em", color: failed ? T.red : T.amber }}>
+              {failed ? (job?.status === "cancelled" ? "cancelled" : "failed") : STATUS_LABEL[project.status]}
             </p>
           )}
           {failed && (
@@ -1080,7 +1113,6 @@ function Waiting({ project, job, pcOnline, paired, busy, budget, onCancel, onRep
             </p>
           )}
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-            {live && job && <button className="sr-btn" onClick={() => onCancel(job)} disabled={busy}>Cancel</button>}
             {!paired && <button className="sr-btn" onClick={onPair}>Pair a PC</button>}
             {failed && budget !== null && <button className="sr-btn" onClick={onReplan} disabled={busy}>Plan again · approve up to ${budget.toFixed(2)}</button>}
           </div>

@@ -17,7 +17,7 @@ import {
 } from "@/lib/studioBundle";
 import {
   type ProjectRow, type PlanSummary, type JobRow, type DeviceRow,
-  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, cancelJob, uploadTake, saveNotes,
+  getProject, listPlans, listJobs, listDevices, loadPlanBundle, loadStyles, queueJob, resendJob, cancelJob, uploadTake, saveNotes,
   budgetFor, online, LIVE, STATUS_LABEL, JOB_LABEL,
 } from "@/lib/studioApi";
 
@@ -160,6 +160,11 @@ export default function StudioReview() {
 
   const liveJob = jobs.find(j => LIVE.includes(j.status)) ?? null;
   const liveId = liveJob?.id;
+  // The newest job failed: say so until it is dismissed or something newer is sent. The video on screen is
+  // still the old version, so a pop-up alone looks as if the change had been ignored.
+  const [seenFailure, setSeenFailure] = useState(() => localStorage.getItem(`studio-failure-seen:${projectId}`));
+  const failedJob = !liveJob && jobs[0]?.status === "failed" && jobs[0].id !== seenFailure ? jobs[0] : null;
+  const dismissFailure = (id: string) => { localStorage.setItem(`studio-failure-seen:${projectId}`, id); setSeenFailure(id); };
   useEffect(() => {
     if (!liveId) return;
     const t = setInterval(async () => {
@@ -369,6 +374,7 @@ export default function StudioReview() {
   const hookMax = b.style?.hook?.max_s ?? 3;
   const hookPick = review.hook ?? b.chosen_hook;
   const shotAt = (t: number) => b.timeline.findIndex(x => t >= x.start && t < x.end);
+  const toRerecord = b.vo_draft.filter(l => l.rerecord).length;
   const rendered = liveJob && liveJob.status !== "queued" ? renderedSeconds(jobProgress(liveJob, !!b.vo), b.timeline, total) : null;
 
   return (
@@ -484,6 +490,11 @@ export default function StudioReview() {
                   Also draft the post caption · up to ${captionUsd.toFixed(2)}
                 </label>
               )}
+              {toRerecord > 0 && (
+                <button className="sr-btn" style={{ color: T.amber }} onClick={() => setTab("vo")}>
+                  {toRerecord} voiceover line{toRerecord !== 1 ? "s" : ""} left out: needs re-recording
+                </button>
+              )}
               <button className="sr-primary" onClick={approve} disabled={busy}
                 title="Your PC renders this version at full quality into the footage folder">
                 Approve &amp; render final
@@ -498,6 +509,13 @@ export default function StudioReview() {
         {liveJob && (
           <div className="sr-band">
             <JobProgressPanel job={liveJob} voiced={!!b.vo} pcOnline={pcOnline} claudeSeconds={liveJob.kind === "plan" ? claudeSeconds.plan : claudeSeconds.revise} busy={busy} onCancel={() => cancel(liveJob)} />
+          </div>
+        )}
+        {failedJob && (
+          <div className="sr-band">
+            <FailedJobBanner job={failedJob} version={b.version} busy={busy} onDismiss={() => dismissFailure(failedJob.id)}
+              onResend={failedJob.wants_revise == null && failedJob.wants_post == null && failedJob.kind !== "plan"
+                ? () => act(() => resendJob(failedJob.id), "Sent again. Your PC is on it.") : undefined} />
           </div>
         )}
         {lastFinal && (
@@ -837,6 +855,30 @@ function Strip({ b, review, now, total, hookMax, active, rendered, onSeek }: {
 }
 
 const answersKey = (id: string) => `studio-answers:${id}`;
+function FailedJobBanner({ job, version, busy, onResend, onDismiss }: {
+  job: JobRow; version: number; busy: boolean; onResend?: () => void; onDismiss: () => void;
+}) {
+  const title = job.kind === "final" ? "The final video wasn't rendered"
+    : job.kind === "plan" ? "The new plan wasn't made"
+    : job.wants_vo != null ? "Your voiceover wasn't added"
+    : job.wants_revise != null ? "The AI revision wasn't finished" : "Your changes weren't applied";
+  return (
+    <div role="alert" style={{ display: "flex", alignItems: "flex-start", gap: 14, flexWrap: "wrap", fontSize: 13.5, lineHeight: 1.5 }}>
+      <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+        <p style={{ margin: 0, fontWeight: 600, color: T.red }}>{title}</p>
+        <p style={{ margin: "2px 0 0", color: T.inkMuted }}>
+          You're still watching version {version}.{job.wants_vo != null && " Your recording is saved, so there's no need to record again."}
+        </p>
+        {job.error && <p style={{ margin: "4px 0 0", color: T.ink, whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 120, overflowY: "auto" }}>{job.error}</p>}
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        {onResend && <button className="sr-btn" onClick={onResend} disabled={busy}>Send again</button>}
+        <button className="sr-btn" onClick={onDismiss}>Dismiss</button>
+      </div>
+    </div>
+  );
+}
+
 function loadAnswers(id: string): Record<number, string> {
   try { return JSON.parse(localStorage.getItem(answersKey(id)) ?? "{}"); } catch { return {}; }
 }
@@ -936,12 +978,18 @@ function VoPanel({ b, review, hookMax, onSeek, onText, file, onFile, onPlace, on
                 {t ? `your take ${secs.toFixed(1)}s` : `${words(l.text)} words · ~${secs.toFixed(1)}s`}
                 {overlaps ? " · runs into the next line" : ""}
               </span>
-              {placed && !t && <Badge tone="amber">Not found in the take</Badge>}
+              {l.rerecord ? <Badge tone="amber">Needs re-recording</Badge> : placed && !t && <Badge tone="amber">Not found in the take</Badge>}
               {moved && <Badge tone="neutral">Moved from {fmt(l.at)} to fit</Badge>}
               {early && <Badge tone="amber">In the hook: OK if the line itself hooks</Badge>}
               {edited && <button className="sr-btn" style={{ padding: "3px 8px", fontSize: 12 }} onClick={() => onText(i, b.vo_draft[i].text)}>Undo edit</button>}
             </div>
             <textarea className="sr-vo" value={l.text} onChange={e => onText(i, e.target.value)} rows={2} aria-label={`Voiceover line at ${fmt(at)}`} />
+            {l.rerecord && (
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
+                <span style={{ flex: "1 1 260px" }}>You recorded: “{l.rerecord}” It's left out of the video until you record the new words.</span>
+                {l.text !== l.rerecord && <button className="sr-btn" style={{ padding: "3px 8px", fontSize: 12 }} onClick={() => onText(i, l.rerecord!)}>Keep my recording</button>}
+              </div>
+            )}
             {l.verify && !placed && (
               <div style={{
                 display: "flex", flexDirection: "column", gap: 8, padding: "10px 11px", borderRadius: 8, fontSize: 13, lineHeight: 1.45,
@@ -1026,7 +1074,7 @@ function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, bu
         <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10, fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
           {edits > 0 && <span>Your {edits} hand edit{edits !== 1 ? "s go" : " goes"} in first; the AI works from the result.</span>}
           {hookChange !== null && <span>Also rebuilds the opening on hook option {hookChange + 1}, your pick in Hook.</span>}
-          {b.vo && <span>Your recorded voiceover keeps its words and is placed again on the new cut.</span>}
+          {b.vo && <span>Your recorded voiceover is placed again on the new cut. If your note corrects something you said, that line is rewritten and marked for re-recording.</span>}
         </div>
         <label className="sr-check" style={{ marginTop: 12 }}>
           <input type="checkbox" checked={remember} disabled={!note.trim()} onChange={e => onRemember(e.target.checked)} />

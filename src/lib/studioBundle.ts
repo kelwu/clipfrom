@@ -4,7 +4,8 @@
 
 export interface HookOption { summary: string; source_moments: string; why: string }
 /** verify: a question for the creator about a fact the line needs ("" = none); choices: likely answers. */
-export interface VoLine { section: string; at: number; text: string; verify: string; choices?: string[] }
+/** rerecord: the words recorded for this line before a correction changed them; it's left out until a take says the new ones. */
+export interface VoLine { section: string; at: number; text: string; verify: string; choices?: string[]; rerecord?: string }
 /** A recorded take, cut into lines and placed on the edit by the PC (kv.voalign). */
 export interface PlacedVo {
   file: string;                                            // take file name (the path stays on the PC)

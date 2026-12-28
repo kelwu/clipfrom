@@ -87,6 +87,13 @@ export async function queueJob(projectId: string, kind: JobKind, planId: string 
 }
 
 export const cancelJob = async (id: string) => { must(await supabase.from("studio_jobs").update({ status: "cancelled" }).eq("id", id).select("id")); };
+/** Send a failed job again exactly as it was. Not for jobs with an AI step: those need a fresh spending approval. */
+export async function resendJob(id: string) {
+  const j = must(await supabase.from("studio_jobs").select("project_id, kind, plan_id, payload").eq("id", id).single()) as
+    { project_id: string; kind: JobKind; plan_id: string | null; payload: Record<string, unknown> | null };
+  await queueJob(j.project_id, j.kind, j.plan_id, j.payload ?? {});
+}
+
 /** Upload a voiceover take recorded in the browser to <owner>/<project>/takes/take-YYYYMMDD-HHMMSS.<ext>.
  *  Returns the file name, which the PC uses to fetch it (studio-device take_url). */
 export async function uploadTake(owner: string, projectId: string, blob: Blob): Promise<string> {

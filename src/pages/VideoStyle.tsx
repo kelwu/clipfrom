@@ -6,12 +6,13 @@ import { supabase } from "@/lib/supabase";
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { ESTIMATES } from "@/lib/estimates";
+import { buildKeepSegments, keptFrames } from "@/lib/cuts";
 import { useCredits } from "@/lib/useCredits";
 import { usePreferences } from "@/lib/usePreferences";
 import UpgradeModal from "@/components/UpgradeModal";
 import BrollLayoutIcon from "@/components/BrollLayoutIcon";
 import { UserVideoCaption } from "@/remotion/UserVideoCaption";
-import type { TranscriptWord, KeepSegment, BrollLayout } from "@/remotion/UserVideoCaption";
+import type { TranscriptWord, BrollLayout } from "@/remotion/UserVideoCaption";
 
 const BROLL_LAYOUTS: { value: BrollLayout | "auto"; label: string; desc: string }[] = [
   { value: "auto",               label: "Auto (AI)",       desc: "AI picks the best layout for each moment" },
@@ -31,8 +32,6 @@ const CAPTION_STYLES = [
   { value: "lower-third", label: "Lower Third",  desc: "Subtitle bar at bottom" },
   { value: "none",        label: "Off",          desc: "No caption overlay" },
 ];
-
-const SILENCE_BUFFER = 4; // frames, mirrors pipeline.ts buildKeepSegments
 
 const C = {
   bg:            "oklch(10% 0.018 255)",
@@ -54,41 +53,6 @@ const C = {
 function formatTs(frame: number): string {
   const s = Math.floor(frame / 30);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
-
-// Mirrors pipeline.ts buildKeepSegments. overrides = set of word-only indices to keep.
-function computeKeepSegments(
-  words: TranscriptWord[],
-  totalFrames: number,
-  overrides: Set<number> = new Set()
-): KeepSegment[] {
-  const wordsOnly = words.filter(w => w.type === "word");
-  const removeRanges = wordsOnly
-    .map((w, idx) => ({ w, idx }))
-    .filter(({ w, idx }) => w.is_filler && !overrides.has(idx))
-    .map(({ w }) => ({
-      start: Math.max(0, w.startFrame - SILENCE_BUFFER),
-      end:   Math.min(totalFrames, w.endFrame + SILENCE_BUFFER),
-    }));
-
-  if (removeRanges.length === 0) return [{ source_start_frame: 0, source_end_frame: totalFrames }];
-
-  const merged = removeRanges
-    .sort((a, b) => a.start - b.start)
-    .reduce<typeof removeRanges>((acc, r) => {
-      const last = acc[acc.length - 1];
-      if (last && r.start <= last.end) { last.end = Math.max(last.end, r.end); return acc; }
-      return [...acc, r];
-    }, []);
-
-  const keeps: KeepSegment[] = [];
-  let cursor = 0;
-  for (const r of merged) {
-    if (r.start > cursor) keeps.push({ source_start_frame: cursor, source_end_frame: r.start });
-    cursor = r.end;
-  }
-  if (cursor < totalFrames) keeps.push({ source_start_frame: cursor, source_end_frame: totalFrames });
-  return keeps;
 }
 
 // ── Toggle component ──────────────────────────────────────────────────────────
@@ -139,6 +103,7 @@ export default function VideoStyle() {
   // User settings
   const [captionStyle,    setCaptionStyle]    = useState("pill");
   const [removeFillers,   setRemoveFillers]   = useState(false);
+  const [trimPauses,      setTrimPauses]      = useState(true);
   const [brollLayout,     setBrollLayout]     = useState<BrollLayout | "auto">("auto");
   const [overrides,       setOverrides]       = useState<Set<number>>(new Set());
   const [showReview,      setShowReview]      = useState(false);
@@ -193,18 +158,18 @@ export default function VideoStyle() {
     .filter(f => !overrides.has(f.wordIdx))
     .reduce((s, w) => s + (w.endFrame - w.startFrame) / 30, 0);
 
-  const keepSegments = removeFillers && activeFillerCount > 0
-    ? computeKeepSegments(transcriptWords, sourceDuration, overrides)
-    : undefined;
+  const cutWith = (pauses: boolean) =>
+    buildKeepSegments(transcriptWords, sourceDuration, { removeFillers, fillerOverrides: overrides, trimPauses: pauses });
+  const pauseSeconds = (keptFrames(cutWith(false)) - keptFrames(cutWith(true))) / 30;
 
-  const outputDuration = keepSegments
-    ? keepSegments.reduce((s, seg) => s + (seg.source_end_frame - seg.source_start_frame), 0)
-    : sourceDuration;
+  const activeCuts     = cutWith(trimPauses);
+  const outputDuration = keptFrames(activeCuts);
+  const keepSegments   = outputDuration < sourceDuration ? activeCuts : undefined;
 
   const removalPct = sourceDuration > 0
     ? Math.round((1 - outputDuration / sourceDuration) * 100)
     : 0;
-  const tooMuchCut = removeFillers && removalPct > 50;
+  const tooMuchCut = removalPct > 50;
 
   const toggleOverride = (idx: number) =>
     setOverrides(prev => {
@@ -237,15 +202,17 @@ export default function VideoStyle() {
         return;
       }
     }
-    await supabase
+    const { error: saveError } = await supabase
       .from("ai_generations")
       .update({
         remove_fillers:   removeFillers,
         filler_overrides: [...overrides],
+        trim_pauses:      trimPauses,
         broll_layout:     brollLayout === "auto" ? null : brollLayout,
       })
       .eq("project_id", projectId);
     setSaving(false);
+    if (saveError) { toast.error("Couldn't save your settings — please try again."); return; }
     navigate(`/results/${projectId}`, {
       state: { projectId, startGeneration: true, userEmail, captionStyle, sourceMode: "video", captions: [], transitionStyle: "cut", videoSource: "user" },
     });
@@ -358,6 +325,23 @@ export default function VideoStyle() {
             </div>
           </div>
 
+          {/* Pause trimming — only shown if there is dead air to cut */}
+          {pauseSeconds >= 0.5 && (
+            <div style={{
+              background: C.surface, border: `1px solid ${C.strokeMed}`, borderRadius: 12,
+              padding: "14px 16px", marginBottom: 8,
+              display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16,
+            }}>
+              <div>
+                <p style={{ margin: "0 0 2px", fontSize: 14, fontWeight: 600, color: C.fg }}>Trim long pauses</p>
+                <p style={{ margin: 0, fontSize: 12, color: C.fgDim, lineHeight: 1.4 }}>
+                  {trimPauses ? "Cutting" : "Could cut"} {pauseSeconds.toFixed(1)}s of silence · video is {formatTs(outputDuration)}
+                </p>
+              </div>
+              <Toggle label="Trim long pauses" on={trimPauses} onChange={setTrimPauses} />
+            </div>
+          )}
+
           {/* Filler removal toggle — only shown if fillers exist */}
           {fillerList.length > 0 && (
             <div style={{ marginBottom: 8 }}>
@@ -452,7 +436,7 @@ export default function VideoStyle() {
                 <path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
               </svg>
               <p style={{ margin: 0, fontSize: 13, color: "#fca5a5", lineHeight: 1.5 }}>
-                <strong>This removes {removalPct}% of your video.</strong> Uncheck some fillers above to keep more of your content.
+                <strong>This removes {removalPct}% of your video.</strong> Turn off a cut above to keep more of it.
               </p>
             </div>
           )}

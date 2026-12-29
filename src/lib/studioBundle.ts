@@ -43,7 +43,11 @@ export interface Plan {
 }
 
 /** What an AI revision was asked and what it changed (plan meta.revision). */
-export interface Revision { note: string; hook: number | null; changes: string[]; style_rule: string; from_version: number | null }
+export interface Revision {
+  note: string; hook: number | null; changes: string[]; style_rule: string; from_version: number | null;
+  agent?: AgentReport | null;       // made in Agent mode: Claude watched the cut and fixed it by itself
+}
+export interface AgentReport { finished: boolean; edits: number; previews: number; not_fixed: string[]; questions: string[] }
 
 export interface Bundle {
   schema: "kv.bundle/1"; id: string; name: string; engine: "montage" | "talk"; created: string;

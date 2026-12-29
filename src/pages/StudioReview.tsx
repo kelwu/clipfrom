@@ -10,7 +10,7 @@ import AboutVideo from "@/components/studio/AboutVideo";
 import { useCredits } from "@/lib/useCredits";
 import { CONTEXT_MAX } from "@/lib/studioProject";
 import {
-  type Bundle, type Review, type PlanItem, type ItemEdit,
+  type Bundle, type AgentReport, type Review, type PlanItem, type ItemEdit,
   loadReview, saveReview, emptyReview, asset, isMontage, hasLength,
   itemSeconds, canTrim, editCount, exportReview, fmt, round, TRIM_STEP, transOf, type Trans,
   voLen,
@@ -35,6 +35,10 @@ const CONTEXT_NOTE = "I added or corrected the facts about this video (NOTES FRO
 // Sent when the creator answers the questions under the voiceover lines; the answers are saved in the facts first.
 const ANSWERS_NOTE = CONTEXT_NOTE + " The newest facts answer the questions in the lines' \"verify\" fields: rewrite only the lines "
   + "they affect (plus any line that would otherwise repeat another line's phrase), and set verify to \"\" and choices to [] on every line whose question is now answered.";
+
+/** The most one Agent mode review may spend. The PC stops before crossing it. Bay Area Diners Club runs cost $0.56 to $1.11. */
+const AGENT_USD = 2;
+type AiMode = "standard" | "agent";
 
 type LoadedBundle = Bundle & { planId: string; version: number };
 
@@ -118,10 +122,11 @@ export default function StudioReview() {
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [budget, setBudget] = useState<number | null>(null);           // for an AI revision of this edit
   const [planBudget, setPlanBudget] = useState<number | null>(null);   // for planning from scratch
-  const [claudeSeconds, setClaudeSeconds] = useState<{ plan: number | null; revise: number | null }>({ plan: null, revise: null });   // longest earlier runs in this style
+  const [claudeSeconds, setClaudeSeconds] = useState<{ plan: number | null; revise: number | null; agent: number | null }>({ plan: null, revise: null, agent: null });   // longest earlier runs in this style
   const [captionStyle, setCaptionStyle] = useState(false);   // the style has post-caption rules
   const [withCaption, setWithCaption] = useState(false);     // opt in per final: it's a paid lookup
   const [askNote, setAskNote] = useState(() => localStorage.getItem(`studio-ask:${projectId}`) ?? "");
+  const [aiMode, setAiMode] = useState<AiMode>("standard");
   const [remember, setRemember] = useState(false);          // add the note to the style's feedback list
   const [busy, setBusy] = useState(false);
   const [bundle, setBundle] = useState<LoadedBundle | null | undefined>(undefined);
@@ -153,7 +158,7 @@ export default function StudioReview() {
         const plan = dl?.cost[p.model] ?? null, revise = plan?.revise ?? plan;
         setBudget(budgetFor(revise?.usd));
         setPlanBudget(budgetFor(plan?.usd));
-        setClaudeSeconds({ plan: plan?.seconds ?? null, revise: revise?.seconds ?? null });
+        setClaudeSeconds({ plan: plan?.seconds ?? null, revise: revise?.seconds ?? null, agent: plan?.agent?.seconds ?? null });
       }).catch(() => { setBudget(budgetFor(null)); setPlanBudget(budgetFor(null)); });
     }).catch(() => setProject(null));
   }, [isAdmin, refresh]);
@@ -174,7 +179,7 @@ export default function StudioReview() {
       if (done.status === "done") {
         const pid = done.result?.plan_id as string | undefined;
         const rev = done.result?.revision as RevisionResult | undefined;
-        toast.success(rev ? `AI revision finished: ${rev.changes.length} change${rev.changes.length !== 1 ? "s" : ""}` : `${JOB_LABEL[done.kind]} finished`);
+        toast.success(rev?.agent ? "The agent finished its review" : rev ? `AI revision finished: ${rev.changes.length} change${rev.changes.length !== 1 ? "s" : ""}` : `${JOB_LABEL[done.kind]} finished`);
         if (rev?.remembered?.line) toast.message(`Saved to the ${rev.remembered.style} style`, { description: rev.remembered.line });
         else if (rev?.remembered?.error) toast.error(rev.remembered.error);
         // a new version is the newest one, which is what a plain address shows; pinning it would go stale
@@ -231,6 +236,15 @@ export default function StudioReview() {
     localStorage.removeItem(`studio-ask:${projectId}`);
     setAskNote(""); setRemember(false);
   }, "Sent. Claude revises the edit on your PC, then it renders a new preview.");
+  // Agent mode: Claude watches the rendered cut, fixes what it finds and watches again, within a spending limit.
+  const askAgent = () => bundle && act(async () => {
+    await queueJob(projectId, "review", bundle.planId, {
+      ...(edits > 0 ? { review: exportReview(bundle, review) } : {}),
+      agent: { note: askNote.trim(), max_usd: AGENT_USD },
+    });
+    localStorage.removeItem(`studio-ask:${projectId}`);
+    setAskNote("");
+  }, "Sent. The agent reviews this cut on your PC and saves its work as a new version.");
   // A new opening has to be re-cut by Claude; a plain "Send changes" job only renders the plan it already has.
   const rebuildHook = () => bundle && budget !== null && hookChange !== null && act(async () => {
     await queueJob(projectId, "review", bundle.planId, {
@@ -508,13 +522,13 @@ export default function StudioReview() {
       <div className="sr-body">
         {liveJob && (
           <div className="sr-band">
-            <JobProgressPanel job={liveJob} voiced={!!b.vo} pcOnline={pcOnline} claudeSeconds={liveJob.kind === "plan" ? claudeSeconds.plan : claudeSeconds.revise} busy={busy} onCancel={() => cancel(liveJob)} />
+            <JobProgressPanel job={liveJob} voiced={!!b.vo} pcOnline={pcOnline} claudeSeconds={liveJob.kind === "plan" ? claudeSeconds.plan : liveJob.wants_agent != null ? claudeSeconds.agent : claudeSeconds.revise} busy={busy} onCancel={() => cancel(liveJob)} />
           </div>
         )}
         {failedJob && (
           <div className="sr-band">
             <FailedJobBanner job={failedJob} version={b.version} busy={busy} onDismiss={() => dismissFailure(failedJob.id)}
-              onResend={failedJob.wants_revise == null && failedJob.wants_post == null && failedJob.kind !== "plan"
+              onResend={failedJob.wants_revise == null && failedJob.wants_agent == null && failedJob.wants_post == null && failedJob.kind !== "plan"
                 ? () => act(() => resendJob(failedJob.id), "Sent again. Your PC is on it.") : undefined} />
           </div>
         )}
@@ -650,7 +664,8 @@ export default function StudioReview() {
             {tab === "ask" && (
               <AskPanel b={b} note={askNote} onNote={t => { setAskNote(t); localStorage.setItem(`studio-ask:${projectId}`, t); }}
                 remember={remember} onRemember={setRemember} hookChange={hookChange} edits={edits}
-                budget={budget} model={project?.model ?? ""} busy={busy || !!liveJob} onSend={askAi} />
+                budget={budget} model={project?.model ?? ""} busy={busy || !!liveJob} onSend={askAi}
+                mode={aiMode} onMode={setAiMode} onAgent={askAgent} />
             )}
 
             {tab === "notes" && (
@@ -861,6 +876,7 @@ function FailedJobBanner({ job, version, busy, onResend, onDismiss }: {
   const title = job.kind === "final" ? "The final video wasn't rendered"
     : job.kind === "plan" ? "The new plan wasn't made"
     : job.wants_vo != null ? "Your voiceover wasn't added"
+    : job.wants_agent != null ? "The agent didn't finish its review"
     : job.wants_revise != null ? "The AI revision wasn't finished" : "Your changes weren't applied";
   return (
     <div role="alert" style={{ display: "flex", alignItems: "flex-start", gap: 14, flexWrap: "wrap", fontSize: 13.5, lineHeight: 1.5 }}>
@@ -1045,50 +1061,77 @@ function Mini({ children, tone }: { children: React.ReactNode; tone?: "amber" })
 }
 
 interface RevisionResult {
-  changes: string[]; style_rule: string;
+  changes: string[]; style_rule: string; agent?: AgentReport;
   remembered?: { line?: string; style?: string; new?: boolean; error?: string };
 }
 
-// Written feedback for Claude. Shows what the AI changed if this version is itself a revision.
-function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, budget, model, busy, onSend }: {
+// Standard: written feedback for Claude, one answer. Agent: Claude reviews and fixes the cut by itself.
+// Shows what the AI changed if this version is itself a revision.
+function AskPanel({ b, note, onNote, remember, onRemember, hookChange, edits, budget, model, busy, onSend, mode, onMode, onAgent }: {
+  mode: AiMode; onMode: (m: AiMode) => void; onAgent: () => void;
   b: Bundle; note: string; onNote: (t: string) => void; remember: boolean; onRemember: (v: boolean) => void;
   hookChange: number | null; edits: number; budget: number | null; model: string; busy: boolean; onSend: () => void;
 }) {
   const r = b.revision;
   const ready = !!note.trim() || hookChange !== null;
   const styleName = b.style?.name ?? "this";
+  const agent = mode === "agent";
+  const montage = b.plan.engine === "montage"; // else a talking-head edit: the voice is in the clips themselves
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
       {r && (
-        <Section title={`What the AI changed${r.from_version ? ` from v${r.from_version}` : ""}`}>
+        <Section title={`What the ${r.agent ? "agent" : "AI"} changed${r.from_version ? ` from v${r.from_version}` : ""}`}>
           {r.note && <p style={{ margin: "0 0 10px", fontSize: 14, lineHeight: 1.5, color: T.ink }}>You asked: “{r.note}”</p>}
           {r.hook !== null && <p style={{ margin: "0 0 10px", fontSize: 14, color: T.inkMuted }}>Opening rebuilt on hook option {r.hook + 1}.</p>}
           <List items={r.changes} />
+          {r.agent && <p style={{ margin: "10px 0 0", fontSize: 13, lineHeight: 1.45, color: T.inkDim }}>This is the agent's own report, and it can be wrong. Watch the cut before you approve it.</p>}
         </Section>
       )}
-      <Section title="Tell the AI what to change"
-        hint="Claude sees the same footage, style rules and About this video as the first plan, plus this version and your note. It changes only what you ask for. Facts (names, places, who's who) belong in About this video.">
+      {!!r?.agent?.not_fixed.length && <Section title="What it couldn't fix"><List items={r.agent.not_fixed} /></Section>}
+      {!!r?.agent?.questions.length && <Section title="Questions for you"><List items={r.agent.questions} /></Section>}
+      <Section title={agent ? "Let the agent review this cut" : "Tell the AI what to change"}
+        hint={agent
+          ? montage
+            ? "Claude watches the cut next to your voiceover, checks the raw clips, fixes what it finds and watches again until it's happy. Your words and the opening shots stay as they are."
+            : "Claude watches the cut next to what you say, checks that the right screen is showing, fixes what it finds and watches again until it's happy. It may cut repeated takes, filler and dead pauses, and lists every word it cuts. The opening stays as it is."
+          : "Claude sees the same footage, style rules and About this video as the first plan, plus this version and your note. It changes only what you ask for. Facts (names, places, who's who) belong in About this video."}>
+        <div role="radiogroup" aria-label="How the AI works" style={{ display: "inline-flex", padding: 3, borderRadius: 9, marginBottom: 12, background: T.bgDeep, border: `1px solid ${T.borderSoft}` }}>
+          {([["standard", "Standard"], ["agent", "Agent"]] as const).map(([m, label]) => (
+            <button key={m} type="button" role="radio" aria-checked={mode === m} onClick={() => onMode(m)} style={{
+              padding: "5px 12px", borderRadius: 7, border: "none", cursor: "pointer", fontSize: 13, fontWeight: 600,
+              background: mode === m ? T.accentSubtle : "transparent", color: mode === m ? T.accent : T.inkMuted,
+            }}>{label}</button>
+          ))}
+        </div>
         <label htmlFor="sr-ask" style={{ position: "absolute", width: 1, height: 1, overflow: "hidden", clip: "rect(0 0 0 0)" }}>Your feedback</label>
         <textarea id="sr-ask" className="sr-vo" rows={4} maxLength={2000} value={note} onChange={e => onNote(e.target.value)}
-          placeholder="e.g. The pupusa section drags: cut it to two shots and open it on the cheese pull." />
+          placeholder={agent ? "Optional: anything it should look at. Leave this empty to let it decide." : montage ? "e.g. The pupusa section drags: cut it to two shots and open it on the cheese pull." : "e.g. Show the finished app while I talk about it, and cut the first take of the intro."} />
         <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10, fontSize: 13, lineHeight: 1.45, color: T.inkMuted }}>
           {edits > 0 && <span>Your {edits} hand edit{edits !== 1 ? "s go" : " goes"} in first; the AI works from the result.</span>}
-          {hookChange !== null && <span>Also rebuilds the opening on hook option {hookChange + 1}, your pick in Hook.</span>}
-          {b.vo && <span>Your recorded voiceover is placed again on the new cut. If your note corrects something you said, that line is rewritten and marked for re-recording.</span>}
+          {agent && hookChange !== null && <span style={{ color: T.amber }}>You picked a new opening in Hook. Rebuild it there first: the agent doesn't change the opening.</span>}
+          {agent && montage && !b.vo && <span>There's no recording yet, so it judges the timing from your script at a normal reading speed.</span>}
+          {!agent && hookChange !== null && <span>Also rebuilds the opening on hook option {hookChange + 1}, your pick in Hook.</span>}
+          {!agent && b.vo && <span>Your recorded voiceover is placed again on the new cut. If your note corrects something you said, that line is rewritten and marked for re-recording.</span>}
         </div>
-        <label className="sr-check" style={{ marginTop: 12 }}>
+        {!agent && <><label className="sr-check" style={{ marginTop: 12 }}>
           <input type="checkbox" checked={remember} disabled={!note.trim()} onChange={e => onRemember(e.target.checked)} />
           Remember this for the {styleName} style
         </label>
         <p style={{ margin: "4px 0 0 22px", fontSize: 12.5, lineHeight: 1.45, color: T.inkDim }}>
           The AI rewrites your note as a general rule and adds it, dated, to the style's feedback list. Every future plan reads it.
-        </p>
+        </p></>}
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 14, flexWrap: "wrap" }}>
-          <button className="sr-primary" onClick={onSend} disabled={busy || !ready || budget === null}>
-            Revise{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
-          </button>
+          {agent ? (
+            <button className="sr-primary" onClick={onAgent} disabled={busy || hookChange !== null}>
+              Start agent review · approve up to ${AGENT_USD.toFixed(2)}
+            </button>
+          ) : (
+            <button className="sr-primary" onClick={onSend} disabled={busy || !ready || budget === null}>
+              Revise{budget !== null ? ` · approve up to $${budget.toFixed(2)}` : ""}
+            </button>
+          )}
           <span style={{ fontSize: 12.5, color: T.inkDim }}>
-            Based on the dearest earlier revision, plus 25%{model ? ` (Claude ${model})` : ""}. Saved as a new version; this one stays in the list.
+            {agent ? `${montage ? "So far it has taken 5 to 16 minutes and cost $0.56 to $1.11 with Claude Opus." : "The one test so far, a 57-second short, took 4 minutes and cost $0.85 with Claude Opus. Longer videos take longer and cost more."} It stops before the limit. Saved as a new version; this one stays in the list.` : <>Based on the dearest earlier revision, plus 25%{model ? ` (Claude ${model})` : ""}. Saved as a new version; this one stays in the list.</>}
           </span>
         </div>
       </Section>

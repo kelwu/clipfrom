@@ -24,7 +24,7 @@ export interface JobRow {
   progress: string | null; error: string | null; result: Record<string, unknown> | null;
   created_at: string; updated_at: string; claimed_at: string | null;
   /** Which optional parts this job asked for (null = not asked), so its steps can be shown up front. */
-  wants_revise: number | null; wants_vo: unknown; wants_post: number | null;
+  wants_revise: number | null; wants_agent: number | null; wants_vo: unknown; wants_post: number | null;
 }
 export interface DeviceRow { id: string; name: string; created_at: string; last_seen_at: string | null; revoked_at: string | null }
 
@@ -59,7 +59,7 @@ export async function listPlans(projectIds?: string[]): Promise<PlanSummary[]> {
 
 export async function listJobs(projectId?: string): Promise<JobRow[]> {
   let q = supabase.from("studio_jobs").select("id, project_id, plan_id, kind, status, progress, error, result, created_at, updated_at, claimed_at, "
-    + "wants_revise:payload->revise->max_usd, wants_vo:payload->voiceover, wants_post:payload->post_caption->max_usd")
+    + "wants_revise:payload->revise->max_usd, wants_agent:payload->agent->max_usd, wants_vo:payload->voiceover, wants_post:payload->post_caption->max_usd")
     .order("created_at", { ascending: false }).limit(200);
   if (projectId) q = q.eq("project_id", projectId);
   return must(await q) as unknown as JobRow[];

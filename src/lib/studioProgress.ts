@@ -11,6 +11,7 @@ export interface JobProgress {
 
 // Order matters: "checking the render" and "rendering …" both mention a render.
 const MATCH: [string, RegExp][] = [
+  ["agent", /^agent:/],
   ["read", /^footage brief/],
   ["check", /^checking the render/],
   ["captions", /^writing caption files/],
@@ -34,7 +35,9 @@ export function jobProgress(job: JobRow, voiced = false): JobProgress {
       ...s("render", "Render full quality"), ...s("check", "Quality check"),
       ...s("captions", "Caption files", voiced), ...s("post", "Post caption", job.wants_post != null),
     ] : [
-      ...s("apply", "Apply your changes", job.wants_revise == null), ...s("read", "Read footage", job.wants_revise != null),
+      ...s("apply", "Apply your changes", job.wants_revise == null && job.wants_agent == null),
+      ...s("read", "Read footage", job.wants_revise != null || job.wants_agent != null),
+      ...s("agent", "Agent reviews and edits", job.wants_agent != null),
       ...s("claude", "Claude revises", job.wants_revise != null),
       ...s("voice", "Place voiceover", job.wants_vo != null || (job.wants_revise != null && voiced)),
       ...s("render", "Render preview"), ...s("upload", "Upload"),

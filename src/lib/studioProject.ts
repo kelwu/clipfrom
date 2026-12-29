@@ -1,8 +1,10 @@
 // ClipFrom Studio: style cards and new-project helpers.
 // Style cards (kv.styles/1) are sent up by the paired PC (kv.agent) into style_profiles.card.
 
-/** The dearest and longest earlier run. `revise` is the same for AI revisions of a finished plan (null: none yet). */
-export interface CostHint { usd: number; seconds: number; runs: number; revise?: Omit<CostHint, "revise"> | null }
+/** The dearest and longest earlier run. `revise` is the same for AI revisions of a finished plan and `agent` for
+ *  Agent mode reviews (null: none yet). */
+export interface RunCost { usd: number; seconds: number; runs: number }
+export interface CostHint extends RunCost { revise?: RunCost | null; agent?: RunCost | null }
 export interface StyleDeliverable {
   id: string; size: [number, number]; platforms: string[]; target_s: [number, number] | null;
   cost: { opus: CostHint | null; sonnet: CostHint | null };

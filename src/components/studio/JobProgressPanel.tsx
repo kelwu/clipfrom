@@ -55,7 +55,7 @@ export default function JobProgressPanel({ job, voiced, pcOnline, waitingText, c
       </div>
       <p role="status" aria-live="polite" style={{ margin: "6px 0 0", fontSize: 13, lineHeight: 1.5, color: queued && !pcOnline ? T.amber : T.inkMuted, overflowWrap: "anywhere" }}>
         {detail}
-        {step === "claude" && claudeSeconds ? ` · the longest run so far in this style took about ${Math.max(1, Math.round(claudeSeconds / 60))} min` : ""}
+        {(step === "claude" || step === "agent") && claudeSeconds ? ` · the longest run so far in this style took about ${Math.max(1, Math.round(claudeSeconds / 60))} min` : ""}
       </p>
       {bar && p.render && (
         <div role="progressbar" aria-label="Rendering" aria-valuemin={0} aria-valuemax={p.render.total} aria-valuenow={p.render.n - 1}

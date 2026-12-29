@@ -10,6 +10,10 @@ import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/contexts/AuthContext";
 import { ESTIMATES } from "@/lib/estimates";
 
+// Must not exceed the user-videos bucket limit (500 MB) or the project-wide storage limit
+const MAX_VIDEO_MB = 500;
+const MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+
 const LOG_LINES = [
   { text: "Reading the article…", color: "text-gray-400" },
   { text: "Finding the key points…", color: "text-gray-400" },
@@ -59,7 +63,7 @@ const STYLE_PRESETS = [
 
 const FAQ_ITEMS = [
   { q: "How long does a video take?", a: "About 10 minutes for an article: a few minutes to make the clips, a pause for your review (we email you when they're ready), then 3–10 minutes to render. Your own talking-head videos take 3–6 minutes. You can close the tab at any point." },
-  { q: "Can I use my own videos?", a: "Yes. Upload a clip of you talking (up to 200 MB) and ClipFrom adds animated captions, cuts filler words, drops in b-roll where it helps, and punches in on your key lines. Longer podcasts or interviews can be turned into several short highlights." },
+  { q: "Can I use my own videos?", a: `Yes. Upload a clip of you talking (up to ${MAX_VIDEO_MB} MB) and ClipFrom adds animated captions, cuts filler words, drops in b-roll where it helps, and punches in on your key lines. Longer podcasts or interviews can be turned into several short highlights.` },
   { q: "What kinds of articles work best?", a: "Anything with a clear narrative — news stories, blog posts, opinion pieces, newsletter editions. If a site blocks automatic reading (paywalls often do), paste the article text instead." },
   { q: "Can I edit the video?", a: "Before the final render you can rewrite or drop any script line, swap individual clips, and change the voice. For your own uploaded videos you can change the caption style or b-roll and re-render. You can always edit the post caption." },
   { q: "Does ClipFrom post to Instagram for me?", a: "Not yet — you get the video file plus a ready-to-paste caption. Direct publishing is on our roadmap." },
@@ -346,10 +350,8 @@ const ArticleInput = () => {
         toast.error("Please upload an MP4, MOV, or WebM video.");
         return;
       }
-      // Supabase Pro tier — limit raised to 200 MB. TUS handles chunked upload.
-      const MAX_SIZE_MB = 200;
-      if (videoFile.size > MAX_SIZE_MB * 1024 * 1024) {
-        toast.error(`Video is too large (${(videoFile.size / 1024 / 1024).toFixed(0)} MB). Maximum is ${MAX_SIZE_MB} MB.`);
+      if (videoFile.size > MAX_VIDEO_BYTES) {
+        toast.error(`Video is too large (${(videoFile.size / 1024 / 1024).toFixed(0)} MB). Maximum is ${MAX_VIDEO_MB} MB.`);
         return;
       }
 
@@ -721,9 +723,9 @@ const ArticleInput = () => {
                           {videoFile ? (
                             <div>
                               <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: C.fg }}>{videoFile.name}</p>
-                              {videoFile.size > 200 * 1024 * 1024 ? (
+                              {videoFile.size > MAX_VIDEO_BYTES ? (
                                 <p style={{ margin: "4px 0 0", fontSize: 11, color: "#f87171", fontWeight: 600 }}>
-                                  {(videoFile.size / 1024 / 1024).toFixed(1)} MB — exceeds the 200 MB limit. Please trim or compress your video.
+                                  {(videoFile.size / 1024 / 1024).toFixed(1)} MB — exceeds the {MAX_VIDEO_MB} MB limit. Please trim or compress your video.
                                 </p>
                               ) : (
                                 <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>{(videoFile.size / 1024 / 1024).toFixed(1)} MB · click to change</p>
@@ -735,13 +737,13 @@ const ArticleInput = () => {
                                 <>
                                   <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: C.fg }}>Upload a podcast or interview</p>
                                   <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>AI picks 3–5 highlight moments → renders each as a Short</p>
-                                  <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>MP4, MOV, WebM · max 200 MB</p>
+                                  <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>MP4, MOV, WebM · max {MAX_VIDEO_MB} MB</p>
                                 </>
                               ) : (
                                 <>
                                   <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: C.fg }}>Upload a video of you talking</p>
                                   <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>Up to ~5 min · captions, b-roll, zooms, filler removal</p>
-                                  <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>MP4, MOV, WebM · max 200 MB</p>
+                                  <p style={{ margin: "4px 0 0", fontSize: 11, color: C.fgMuted }}>MP4, MOV, WebM · max {MAX_VIDEO_MB} MB</p>
                                 </>
                               )}
                             </div>
@@ -767,7 +769,7 @@ const ArticleInput = () => {
                     <div style={{ padding: 10 }}>
                       {(() => {
                         const outOfCredits = user && !isAdmin && credits !== null && credits < 1;
-                        const videoTooLarge = (inputMode === "video" || inputMode === "long_video") && !!videoFile && videoFile.size > 200 * 1024 * 1024;
+                        const videoTooLarge = (inputMode === "video" || inputMode === "long_video") && !!videoFile && videoFile.size > MAX_VIDEO_BYTES;
                         return (
                           <button
                             type="submit"
@@ -784,7 +786,7 @@ const ArticleInput = () => {
                               transition: "all 0.15s",
                             }}
                           >
-                            {outOfCredits ? "Out of credits — upgrade to continue" : videoTooLarge ? "Video too large (max 200 MB)" : inputMode === "video" ? "Upload & transcribe" : inputMode === "long_video" ? "Upload & find highlights" : user ? "Generate my video" : "Sign up free & generate"}
+                            {outOfCredits ? "Out of credits — upgrade to continue" : videoTooLarge ? `Video too large (max ${MAX_VIDEO_MB} MB)` : inputMode === "video" ? "Upload & transcribe" : inputMode === "long_video" ? "Upload & find highlights" : user ? "Generate my video" : "Sign up free & generate"}
                             {!outOfCredits && <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M5 12h14M12 5l7 7-7 7"/></svg>}
                           </button>
                         );

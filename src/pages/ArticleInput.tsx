@@ -9,6 +9,7 @@ import * as tus from "tus-js-client";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/contexts/AuthContext";
 import { ESTIMATES } from "@/lib/estimates";
+import { checkVideoFile } from "@/lib/videoFile";
 
 // Must not exceed the user-videos bucket limit (500 MB) or the project-wide storage limit
 const MAX_VIDEO_MB = 500;
@@ -355,18 +356,14 @@ const ArticleInput = () => {
         return;
       }
 
-      // Read the duration now: if the browser can't open the file, the transcriber can't either
-      const videoDurationFrames = await new Promise<number>((resolve) => {
-        const vid = document.createElement("video");
-        vid.preload = "metadata";
-        vid.onloadedmetadata = () => { resolve(Math.round(vid.duration * 30)); URL.revokeObjectURL(vid.src); };
-        vid.onerror = () => { resolve(-1); URL.revokeObjectURL(vid.src); };
-        vid.src = URL.createObjectURL(videoFile);
-      });
-      if (videoDurationFrames < 0) {
-        toast.error("We can't read this video file. Export it as MP4 (H.264) and try again.");
+      const check = await checkVideoFile(videoFile);
+      if (check.ok === false) {
+        toast.error(check.reason === "unreadable"
+          ? "Your device wouldn't let us open that file. Save it to your device, then choose it again."
+          : "That file doesn't look like a video. Please choose an MP4, MOV, or WebM.");
         return;
       }
+      const videoDurationFrames = check.durationFrames;
       if (inputMode === "video" && videoDurationFrames > 5 * 60 * 30) {
         toast.message("That's a long clip — for podcasts and interviews, the Long video tab turns it into several shorts.");
       }

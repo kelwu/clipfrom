@@ -169,8 +169,10 @@ export default function VideoStyle() {
       .then(({ data, error }) => {
         if (error || !data) { setFetchError("Could not load project data."); setLoading(false); return; }
         setVideoUrl(data.user_video_url ?? "");
-        setTranscriptWords(Array.isArray(data.transcript_words) ? data.transcript_words : []);
-        setSourceDuration(data.video_duration_frames ?? 1800);
+        const words = Array.isArray(data.transcript_words) ? data.transcript_words : [];
+        setTranscriptWords(words);
+        // Length is missing when the browser could not read it at upload: end just after the last word
+        setSourceDuration(data.video_duration_frames ?? (words.length ? words[words.length - 1].endFrame + 30 : 1800));
         setLoading(false);
       });
   }, [projectId]);
